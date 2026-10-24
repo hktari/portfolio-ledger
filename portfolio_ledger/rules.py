@@ -1,0 +1,144 @@
+"""Load config/rules.yml into frozen dataclasses with Decimal money.
+
+PyYAML would give us floats for 0.04 and 0.5; we re-read every numeric field
+from its string form so no float ever enters the system.
+"""
+import os
+from dataclasses import dataclass
+from decimal import Decimal
+from pathlib import Path
+
+import yaml
+
+
+def _env_or(key: str, fallback):
+    """An env var when set and non-blank, else the config value."""
+    value = os.environ.get(key, "").strip()
+    return value or fallback
+
+
+def _dec(value) -> Decimal:
+    if value is None:
+        raise ValueError("expected a number, got null")
+    return Decimal(str(value))
+
+
+@dataclass(frozen=True)
+class SizingRules:
+    target_count: int
+    floor_mult: Decimal
+    cap_mult: Decimal
+
+
+@dataclass(frozen=True)
+class TriggerRules:
+    risk_limit_pct: Decimal
+    trailing_pct: Decimal
+    profit_target: Decimal | None
+    # How much further a continuous condition must deteriorate before it is
+    # worth saying again. Risk limit and the tripwires are edge-triggered, so
+    # a position sitting at -38% reports once; this is what re-opens the
+    # channel when -38% becomes -50%.
+    renotify_pct: Decimal = Decimal("10")
+
+
+@dataclass(frozen=True)
+class HarvestRules:
+    unlock_nav_eur: Decimal
+    target_monthly_eur: Decimal
+    withdrawal_rate: Decimal
+
+
+@dataclass(frozen=True)
+class NotifyRules:
+    # All three may come from rules.yml or from the environment (NOTIFY_FROM,
+    # NOTIFY_TO, NOTIFY_RESEND_FROM); the environment wins. Nothing is
+    # defaulted: an address nobody configured is never guessed at, and
+    # delivery fails loudly instead.
+    sender: str | None
+    to: str | None
+    # From address for the Resend (HTTPS) channel. Resend rejects any From
+    # outside a domain verified on the account, and that domain is not the same
+    # as the SMTP mailbox - hence a second field rather than reusing `sender`.
+    # None disables the Resend channel rather than guessing at an address.
+    resend_from: str | None = None
+
+
+@dataclass(frozen=True)
+class PriceRules:
+    primary: str
+    fallback_us: str
+
+
+@dataclass(frozen=True)
+class HoldingsRules:
+    """Thresholds for positions declared outside IBKR.
+
+    Sleeve-level only. Declared holdings get no per-position equity trigger:
+    the -25% risk limit and trailing stop were calibrated for equities, and on
+    crypto a -25% drawdown is an ordinary week.
+    """
+    # How stale a hand-kept quantity may get before the scan says so. This is
+    # what substitutes for the structural no-drift guarantee the ledger rule
+    # gives facts that come from IBKR on every run.
+    stale_after_days: int
+    # Share of total NAV the declared sleeve may reach. None disables the
+    # check rather than defaulting to a number nobody chose.
+    max_weight_pct: Decimal | None
+
+
+@dataclass(frozen=True)
+class Rules:
+    sizing: SizingRules
+    triggers: TriggerRules
+    harvest: HarvestRules
+    notify: NotifyRules
+    prices: PriceRules
+    # None when the portfolio declares no holdings outside IBKR, which is the
+    # normal case and must stay indistinguishable from how it behaved before.
+    holdings: HoldingsRules | None = None
+
+
+def load_rules(path: Path) -> Rules:
+    raw = yaml.safe_load(path.read_text())
+    t = raw["triggers"]
+    notify = raw.get("notify") or {}
+    raw_holdings = raw.get("holdings")
+    holdings = None if raw_holdings is None else HoldingsRules(
+        # Subscripted, not .get: a holdings block without this key is a
+        # mistake, and defaulting would hardcode a threshold in a module.
+        stale_after_days=int(raw_holdings["stale_after_days"]),
+        # Subscripted, not .get: an omitted key must be loud. Defaulting to
+        # "off" would be a threshold decided in a module, and this is the one
+        # check that speaks to the size of a hand-kept sleeve. Disabling it
+        # takes a deliberate `max_weight_pct: null`.
+        max_weight_pct=(None if raw_holdings["max_weight_pct"] is None
+                        else _dec(raw_holdings["max_weight_pct"])),
+    )
+    return Rules(
+        sizing=SizingRules(
+            target_count=int(raw["sizing"]["target_count"]),
+            floor_mult=_dec(raw["sizing"]["floor_mult"]),
+            cap_mult=_dec(raw["sizing"]["cap_mult"]),
+        ),
+        triggers=TriggerRules(
+            risk_limit_pct=_dec(t["risk_limit_pct"]),
+            trailing_pct=_dec(t["trailing_pct"]),
+            profit_target=None if t.get("profit_target") is None else _dec(t["profit_target"]),
+            renotify_pct=_dec(t.get("renotify_pct", 10)),
+        ),
+        harvest=HarvestRules(
+            unlock_nav_eur=_dec(raw["harvest"]["unlock_nav_eur"]),
+            target_monthly_eur=_dec(raw["harvest"]["target_monthly_eur"]),
+            withdrawal_rate=_dec(raw["harvest"]["withdrawal_rate"]),
+        ),
+        notify=NotifyRules(
+            sender=_env_or("NOTIFY_FROM", notify.get("from")),
+            to=_env_or("NOTIFY_TO", notify.get("to")),
+            resend_from=_env_or("NOTIFY_RESEND_FROM", notify.get("resend_from")),
+        ),
+        prices=PriceRules(
+            primary=raw["prices"]["primary"], fallback_us=raw["prices"]["fallback_us"]
+        ),
+        holdings=holdings,
+    )

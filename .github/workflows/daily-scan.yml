@@ -1,0 +1,228 @@
+name: daily-scan
+on:
+  # Meant for a PRIVATE copy of this repository holding your real portfolios.
+  # It does nothing until you set the repository variable
+  # PORTFOLIO_SCAN_ENABLED=true (Settings -> Secrets and variables -> Actions
+  # -> Variables), so a public fork does not fail every night for want of a
+  # portfolio. Enable it once every position has a ledger entry, so
+  # `unledgered` no longer fires and an alert means something changed.
+  #
+  # GitHub cron is UTC and ignores DST, so one fixed time must clear the
+  # 16:00 ET close in both regimes. 21:30 UTC is 16:30 EST (Nov-Mar) and
+  # 17:30 EDT (Mar-Nov) - after the close all year. 20:30 UTC would be
+  # 15:30 EST, mid-session, for the four EST months.
+  schedule:
+    - cron: "30 21 * * 1-5"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  scan:
+    if: vars.PORTFOLIO_SCAN_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync
+
+      # The scan's exit code is the signal: 0 clean and verified, 1 something
+      # fired, 2 the scan itself failed. `continue-on-error` would collapse all
+      # three into a green job, so the step captures the code and exits 0
+      # itself; the final step re-raises a real failure.
+      - name: Run scans
+        id: scan
+        shell: bash
+        env:
+          # One token/query-id pair per portfolio, under the names that
+          # portfolio's portfolio.yml declares (ibkr.token_env and
+          # ibkr.query_id_env). Add a pair here for each book you scan.
+          IBKR_FLEX_TOKEN: ${{ secrets.IBKR_FLEX_TOKEN }}
+          IBKR_FLEX_QUERY_ID: ${{ secrets.IBKR_FLEX_QUERY_ID }}
+          FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
+          # Optional overrides for the addresses in rules.yml.
+          NOTIFY_FROM: ${{ secrets.NOTIFY_FROM }}
+          NOTIFY_TO: ${{ secrets.NOTIFY_TO }}
+          NOTIFY_RESEND_FROM: ${{ secrets.NOTIFY_RESEND_FROM }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_SECURITY: ${{ secrets.SMTP_SECURITY }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+        run: |
+          # One job looping every book, not a parallel matrix. The commit step
+          # below re-points the index at the live branch tip and retries the
+          # push; that was written for one pusher racing a human commit, and
+          # two concurrent jobs amending each other's commits is a different
+          # and worse failure mode.
+          set +e
+          worst=0
+          : > scan-codes.txt
+          # Discovery failing, or finding nothing enabled, must NOT read as a
+          # clean night. `set +e` plus an empty `$(...)` would skip the loop,
+          # leave worst=0 and scan-codes.txt empty, open no issue and exit the
+          # job green - a night where nothing was verified reported as a night
+          # where nothing was wrong. One typo in a portfolio.yml, the file
+          # you edit by hand, is enough to trigger it.
+          names=$(uv run python -m portfolio_ledger.portfolio --enabled)
+          if [ $? -ne 0 ] || [ -z "$names" ]; then
+            echo "portfolio discovery failed or found no enabled portfolio - nothing was verified" >&2
+            printf '%s %s\n' "(discovery)" "2" >> scan-codes.txt
+            worst=2
+          fi
+          for name in $names; do
+            uv run portfolio-ledger --portfolio "$name" > "scan-$name.log" 2>&1
+            code=$?
+            printf '%s %s\n' "$name" "$code" >> scan-codes.txt
+            echo "--- $name (exit $code) ---"
+            cat "scan-$name.log"
+            # 2 beats 1 beats 0, so max is the right aggregate: a failure must
+            # never be masked by another book having merely fired.
+            if [ "$code" -gt "$worst" ]; then worst=$code; fi
+          done
+          set -e
+          echo "worst=$worst" >> "$GITHUB_OUTPUT"
+          # The step itself always succeeds; the final step re-raises a real
+          # failure. continue-on-error would collapse all three exit codes
+          # into a green job.
+          exit 0
+
+      # Runs whatever the scan did, so the repo stays active: GitHub disables a
+      # schedule after 60 days without repository activity, and a run that only
+      # ever fails would otherwise quietly switch the whole monitor off.
+      - name: Commit state and heartbeat
+        if: always()
+        shell: bash
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # The Flex XML holds account data and is regenerated every run.
+          rm -f portfolios/*/state/flex_latest.xml
+          # One line per discovered portfolio: its exit code if it was
+          # scanned, 'disabled' if it was skipped. A book switched off for
+          # weeks is then a visible fact rather than an absence.
+          #
+          # Discovery failure must NOT take this step down with it. The runner
+          # runs `shell: bash` as `bash -eo pipefail`, so piping a failing
+          # command into `while read` aborts the script here - before the push
+          # below. The heartbeat is what keeps the schedule alive (60 days
+          # without repository activity and GitHub disables the workflow), so a
+          # malformed portfolio.yml must cost us one legible heartbeat line,
+          # never the push.
+          portfolio_states=$(uv run python -m portfolio_ledger.portfolio --all || true)
+          {
+            printf '%s run=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${{ github.run_number }}"
+            if [ -z "$portfolio_states" ]; then
+              printf '  (portfolio discovery failed - see the run log)\n'
+            else
+              printf '%s\n' "$portfolio_states" | while read -r name state; do
+                # `|| true` because awk exits non-zero when scan-codes.txt is
+                # absent, which happens whenever this always() step runs after
+                # a skipped or cancelled scan step - and a failing assignment
+                # aborts under `set -e`.
+                code=$(awk -v n="$name" '$1 == n { print $2 }' scan-codes.txt 2>/dev/null || true)
+                printf '  %s %s\n' "$name" "${code:-$state}"
+              done
+            fi
+          } > state/heartbeat
+          # Re-point the index at whatever the branch tip is NOW, keeping the
+          # working tree - which holds the state files this run just wrote.
+          # Committing on top of the live tip makes a conflict impossible by
+          # construction, rather than something to resolve.
+          #
+          # A rebase cannot do this job here. state/ is generated output that
+          # every run rewrites, and it is committed on purpose: silence is
+          # only provable if the evidence is recorded, and the edge-triggered
+          # alerts read yesterday's state. So any day a
+          # scan was also run and pushed locally, both sides have added a
+          # different state/last_scan.json and `git pull --rebase` stops on an
+          # add/add conflict. The heartbeat is what keeps the schedule alive -
+          # 60 days of failed pushes and GitHub disables the workflow and the
+          # monitor is silently off - so it must not depend on a merge.
+          #
+          # Only portfolios/*/state/, portfolios/*/reviews/ and state/heartbeat
+          # are staged, so anything else the fetched tip changed is left alone
+          # rather than being reverted by this step.
+          git fetch origin "${GITHUB_REF_NAME}"
+          git reset --mixed "origin/${GITHUB_REF_NAME}"
+          # -f: the public .gitignore ignores scan output; a private copy
+          # commits it deliberately.
+          git add -f portfolios/*/state/ portfolios/*/reviews/ state/heartbeat || true
+          git reset -q -- 'portfolios/*/state/flex_latest.xml' || true
+          git diff --staged --quiet || git commit -m "chore: scan ${{ github.run_number }}"
+          # Retry only covers the narrow race of a push landing between the
+          # fetch and ours.
+          for attempt in 1 2 3; do
+            if git push; then
+              exit 0
+            fi
+            echo "push rejected (attempt $attempt); re-basing the index on the new tip"
+            git fetch origin "${GITHUB_REF_NAME}"
+            git reset --soft "origin/${GITHUB_REF_NAME}"
+            git commit --amend --no-edit || true
+          done
+          echo "could not push the heartbeat after 3 attempts" >&2
+          exit 1
+
+      # One issue per portfolio that fired or failed. A failure on one book
+      # must not suppress the other book's report.
+      - name: Open an issue per portfolio that fired or failed
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            if (!fs.existsSync('scan-codes.txt')) return;
+            const today = new Date().toISOString().slice(0, 10);
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}` +
+                           `/actions/runs/${context.runId}`;
+            const read = (p) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : null);
+            const lines = fs.readFileSync('scan-codes.txt', 'utf8').trim().split('\n');
+            for (const line of lines) {
+              if (!line.trim()) continue;
+              const [name, codeStr] = line.trim().split(/\s+/);
+              const code = Number(codeStr);
+              if (code === 0) continue;
+              const alert = read(`portfolios/${name}/reviews/${today}-daily-alert.md`);
+              if (code === 1) {
+                await github.rest.issues.create({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  title: `Portfolio triggers (${name}) ${today}`,
+                  body: alert ||
+                    'Scan reported triggers but wrote no alert file - check the run log.',
+                });
+                continue;
+              }
+              // Exit 2 means the scan never reached delivery, so the channel
+              // the user actually watches is the one a total failure cannot
+              // reach. Carry the real error text, not "check the run log".
+              const log = read(`scan-${name}.log`) || '(no output captured)';
+              let body =
+                `The \`${name}\` scan exited ${code}. No email was sent and today's ` +
+                `positions were NOT verified.\n\n## Error output\n\n\`\`\`\n` +
+                `${log.slice(-8000)}\n\`\`\`\n\n[Run log](${runUrl})`;
+              if (alert) {
+                body += `\n\n## Alert file written before the failure\n\n${alert}`;
+              }
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: `Portfolio scan FAILED (${name}) ${today}`,
+                body,
+              });
+            }
+
+      # Fail the job for real, so GitHub's own workflow-failure notification
+      # fires. Exit 1 is a working scan that found something, not a failure.
+      - name: Fail the job when any scan failed
+        if: steps.scan.outputs.worst != '0' && steps.scan.outputs.worst != '1'
+        run: |
+          echo "worst scan exit was ${{ steps.scan.outputs.worst }}" >&2
+          cat scan-codes.txt >&2 || true
+          exit 1

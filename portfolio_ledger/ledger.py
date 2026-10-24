@@ -1,0 +1,153 @@
+"""The ledger: per-position decisions, and nothing else.
+
+Facts (quantity, cost basis, market value, FX) come from IBKR on every run and
+must never appear here - that is what makes ledger drift structurally
+impossible.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import re
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+import yaml
+
+VALID_OPS = {"<=", ">="}
+FACT_FIELDS = {"quantity", "cost_basis", "cost_price", "market_value", "nav", "fx_rate"}
+REQUIRED = ("ticker", "currency", "theme", "conviction", "stale_after")
+_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_OR = re.compile(r"^\s*or\s+|\s+or\s*$")
+
+
+class LedgerError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Limit:
+    op: str
+    value: Decimal
+
+    def is_breached(self, price: Decimal) -> bool:
+        return price <= self.value if self.op == "<=" else price >= self.value
+
+
+@dataclass(frozen=True)
+class StaleAfter:
+    date: dt.date | None
+    event: str | None
+
+    def is_elapsed(self, today: dt.date) -> bool:
+        """Only a date can elapse on a clock. An event is judged by a human."""
+        return self.date is not None and today >= self.date
+
+
+@dataclass(frozen=True)
+class LedgerEntry:
+    ticker: str
+    currency: str
+    theme: str
+    conviction: int
+    stop: Limit | None
+    target: Limit | None
+    stale_after: StaleAfter
+    next_catalyst: str | None
+    wiki: str | None
+    thesis: str
+    path: Path
+
+
+def _split_frontmatter(text: str, path: Path) -> tuple[dict, str]:
+    if not text.startswith("---"):
+        raise LedgerError(f"{path}: file does not start with YAML frontmatter")
+    parts = text.split("---", 2)
+    if len(parts) < 3:
+        raise LedgerError(f"{path}: unterminated YAML frontmatter")
+    try:
+        meta = yaml.safe_load(parts[1]) or {}
+    except yaml.YAMLError as exc:
+        raise LedgerError(f"{path}: invalid YAML frontmatter: {exc}") from exc
+    if not isinstance(meta, dict):
+        raise LedgerError(f"{path}: frontmatter is not a mapping")
+    return meta, parts[2].strip()
+
+
+def _limit(raw, path: Path, name: str) -> Limit | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or "op" not in raw or "value" not in raw:
+        raise LedgerError(f"{path}: {name} must be a mapping with 'op' and 'value'")
+    op = str(raw["op"])
+    if op not in VALID_OPS:
+        raise LedgerError(f"{path}: {name} operator {op!r} must be one of {sorted(VALID_OPS)}")
+    try:
+        return Limit(op=op, value=Decimal(str(raw["value"])))
+    except InvalidOperation as exc:
+        raise LedgerError(f"{path}: {name} value is not a number") from exc
+
+
+def _stale_after(raw, path: Path) -> StaleAfter:
+    text = "" if raw is None else str(raw).strip()
+    if not text:
+        raise LedgerError(f"{path}: stale_after must be a date, an event, or both")
+    match = _DATE.search(text)
+    if not match:
+        return StaleAfter(date=None, event=text)
+    try:
+        date = dt.date.fromisoformat(match.group())
+    except ValueError as exc:
+        raise LedgerError(f"{path}: invalid date in stale_after: {match.group()!r}") from exc
+    # str.strip(" or") would strip any of {' ','o','r'} from both ends, turning
+    # "reorg" into "eorg". Remove a leading/trailing 'or' token instead.
+    event = _OR.sub("", text.replace(match.group(), "", 1)).strip()
+    return StaleAfter(date=date, event=event or None)
+
+
+def parse_entry(path: Path) -> LedgerEntry:
+    meta, body = _split_frontmatter(path.read_text(), path)
+
+    leaked = FACT_FIELDS & set(meta)
+    if leaked:
+        raise LedgerError(
+            f"{path}: {sorted(leaked)} are facts, not decisions - they come from IBKR "
+            "on every run and must not be stored in the ledger"
+        )
+
+    missing = [f for f in REQUIRED if f not in meta]
+    if missing:
+        raise LedgerError(f"{path}: missing required field(s): {missing}")
+
+    raw_conviction = meta["conviction"]
+    if isinstance(raw_conviction, bool) or not isinstance(raw_conviction, int):
+        raise LedgerError(
+            f"{path}: conviction must be an integer, not {type(raw_conviction).__name__}: {raw_conviction!r}"
+        )
+    conviction = raw_conviction
+    if not 1 <= conviction <= 10:
+        raise LedgerError(f"{path}: conviction {conviction} out of range 1-10")
+
+    return LedgerEntry(
+        ticker=str(meta["ticker"]),
+        currency=str(meta["currency"]),
+        theme=str(meta["theme"]),
+        conviction=conviction,
+        stop=_limit(meta.get("stop"), path, "stop"),
+        target=_limit(meta.get("target"), path, "target"),
+        stale_after=_stale_after(meta.get("stale_after"), path),
+        next_catalyst=meta.get("next_catalyst"),
+        wiki=meta.get("wiki"),
+        thesis=body,
+        path=path,
+    )
+
+
+def load_ledger(directory: Path) -> dict[str, LedgerEntry]:
+    entries: dict[str, LedgerEntry] = {}
+    for path in sorted(directory.glob("*.md")):
+        entry = parse_entry(path)
+        if entry.ticker in entries:
+            raise LedgerError(f"{path}: duplicate ticker {entry.ticker}")
+        entries[entry.ticker] = entry
+    return entries

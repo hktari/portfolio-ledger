@@ -1,0 +1,62 @@
+{
+ "XMEM": {
+  "price": "250",
+  "currency": "USD",
+  "high_since": "262"
+ },
+ "XDRN.AX": {
+  "price": "2.00",
+  "currency": "AUD",
+  "high_since": "3.00"
+ },
+ "XGRD": {
+  "price": "220",
+  "currency": "USD",
+  "high_since": "224"
+ },
+ "XCHP": {
+  "price": "160",
+  "currency": "USD",
+  "high_since": "190"
+ },
+ "XLAB": {
+  "price": "52",
+  "currency": "USD",
+  "high_since": "58"
+ },
+ "XTNY": {
+  "price": "28",
+  "currency": "USD",
+  "high_since": "31"
+ },
+ "XBOT": {
+  "price": "70",
+  "currency": "USD",
+  "high_since": "104"
+ },
+ "XORB": {
+  "price": "190",
+  "currency": "USD",
+  "high_since": "196"
+ },
+ "XGNM": {
+  "price": "33",
+  "currency": "USD",
+  "high_since": "36"
+ },
+ "XWND.DE": {
+  "price": "22",
+  "currency": "EUR",
+  "high_since": "23"
+ },
+ "XURN": {
+  "price": "12",
+  "currency": "USD",
+  "high_since": "13"
+ },
+ "XPMT": {
+  "price": "68",
+  "currency": "USD",
+  "high_since": "71"
+ }
+}

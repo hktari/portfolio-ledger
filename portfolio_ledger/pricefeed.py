@@ -1,0 +1,258 @@
+"""Price sources behind one protocol, with explicit data gaps.
+
+A source returns None on any failure so the caller falls through. A symbol no
+source could price becomes a gap - never a price, and never an assumption that
+the position is untriggered.
+"""
+from __future__ import annotations
+
+import calendar
+import datetime as dt
+import json
+import urllib.request
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+from typing import Callable, Protocol
+
+USER_AGENT = "Mozilla/5.0"
+TIMEOUT = 25
+
+# IBKR listing-exchange prefix -> Yahoo suffix. US listings take no suffix.
+SUFFIXES = {
+    "ASX": ".AX",
+    "KSE": ".KS",
+    "KRX": ".KS",
+    "LSEETF": ".L",
+    "IBIS2": ".DE",
+}
+
+
+@dataclass(frozen=True)
+class Quote:
+    symbol: str
+    price: Decimal
+    currency: str
+    source: str
+
+
+class PriceSource(Protocol):
+    name: str
+
+    def get_latest(self, symbol: str) -> Quote | None: ...
+
+
+@dataclass(frozen=True)
+class PriceResult:
+    quotes: dict[str, Quote]
+    gaps: list[str] = field(default_factory=list)
+
+
+def http_json(url: str) -> dict:
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        return json.load(response)
+
+
+def yahoo_symbol(ticker: str) -> str:
+    """Map an IBKR EXCHANGE:SYMBOL ticker to a Yahoo symbol.
+
+    IBKR is inconsistent about the suffix: the live Flex statement returns
+    ``KRX:999990.KS`` with ``.KS`` already attached, while other rows carry a
+    bare symbol. Appending unconditionally produced ``999990.KS.KS``, which
+    Yahoo does not resolve, so the position dropped into gaps and the report
+    valued it at the stale statement mark instead. Only add the suffix
+    when the symbol does not already end with it.
+    """
+    if ":" not in ticker:
+        return ticker
+    exchange, symbol = ticker.split(":", 1)
+    suffix = SUFFIXES.get(exchange.upper(), "")
+    if suffix and symbol.upper().endswith(suffix):
+        return symbol
+    return f"{symbol}{suffix}"
+
+
+def _is_pence(currency: str) -> bool:
+    """Whether a Yahoo currency code means pence rather than pounds.
+
+    Yahoo marks pence with a lowercase ``p`` - ``GBp`` - and pounds with
+    ``GBP``, so this cannot be a case-insensitive comparison. ``GBX`` is the
+    other spelling in circulation for the same thing.
+    """
+    return currency == "GBp" or currency.upper() == "GBX"
+
+
+def _from_pence(price: Decimal, currency: str) -> tuple[Decimal, str]:
+    """Convert a pence quote to pounds, leaving anything else untouched.
+
+    The LSE answers in more than one currency: one listing comes back in GBP,
+    another in USD and a third in GBp, on the same exchange. So this is keyed off
+    the currency the response itself reports, never off the exchange. Left
+    unconverted a pence quote overstates the position by 100x, which is worse
+    than no quote at all because it looks like data.
+    """
+    if _is_pence(currency):
+        return price / Decimal(100), "GBP"
+    return price, currency
+
+
+def _decimal(value) -> Decimal | None:
+    try:
+        result = Decimal(str(value))
+    except (InvalidOperation, TypeError):
+        return None
+    return result if result > 0 else None
+
+
+class YahooSource:
+    name = "yahoo"
+
+    def __init__(self, fetch_json: Callable[[str], dict] = http_json):
+        self._fetch = fetch_json
+
+    def get_latest(self, symbol: str) -> Quote | None:
+        url = (
+            "https://query1.finance.yahoo.com/v8/finance/chart/"
+            f"{symbol}?interval=1d&range=1d"
+        )
+        try:
+            payload = self._fetch(url)
+            results = (payload.get("chart") or {}).get("result")
+            if not results:
+                return None
+            meta = results[0]["meta"]
+            price = _decimal(meta.get("regularMarketPrice"))
+            if price is None:
+                return None
+            price, currency = _from_pence(price, meta.get("currency", ""))
+            return Quote(symbol, price, currency, self.name)
+        except Exception:
+            return None
+
+    def get_high_since(self, symbol: str, since: dt.date) -> Decimal | None:
+        """Highest daily close from `since` to now, for anchoring a peak.
+
+        `since` is the position's open date, so the peak is one the holder
+        actually saw: a high from before the position existed is not a
+        drawdown anyone had. Closes rather than intraday highs, so
+        the anchored peak is comparable with the closing prices update_peaks
+        will keep raising it with.
+        """
+        start = calendar.timegm(since.timetuple())
+        # Tomorrow, so today's bar is inside the window whatever the timezone.
+        end = calendar.timegm((dt.date.today() + dt.timedelta(days=1)).timetuple())
+        url = (
+            "https://query1.finance.yahoo.com/v8/finance/chart/"
+            f"{symbol}?interval=1d&period1={start}&period2={end}"
+        )
+        try:
+            payload = self._fetch(url)
+            results = (payload.get("chart") or {}).get("result")
+            if not results:
+                return None
+            quotes = (results[0].get("indicators") or {}).get("quote") or []
+            if not quotes:
+                return None
+            closes = [_decimal(c) for c in (quotes[0].get("close") or []) if c is not None]
+            valid = [c for c in closes if c is not None]
+            if not valid:
+                return None
+            high = max(valid)
+            # Same pence trap as get_latest. A peak left in pence sits 100x
+            # above every price it is compared with, so the trailing tripwire
+            # would never fire again on that position.
+            high, _ = _from_pence(high, (results[0].get("meta") or {}).get("currency", ""))
+            return high
+        except Exception:
+            return None
+
+
+class FinnhubSource:
+    name = "finnhub"
+
+    def __init__(self, api_key: str, fetch_json: Callable[[str], dict] = http_json):
+        self._key = api_key
+        self._fetch = fetch_json
+
+    def get_latest(self, symbol: str) -> Quote | None:
+        url = f"https://finnhub.io/api/v1/quote?symbol={symbol}&token={self._key}"
+        try:
+            payload = self._fetch(url)
+            if "error" in payload:
+                return None
+            price = _decimal(payload.get("c"))
+            if price is None:
+                return None
+            # Finnhub's free tier is US-only; those listings quote in USD.
+            return Quote(symbol, price, "USD", self.name)
+        except Exception:
+            return None
+
+
+class StaticSource:
+    """Prices from a local table - for offline runs, demos and tests.
+
+    The table is keyed by the same symbol the live sources are asked for
+    (the Yahoo form, e.g. ``XDRN.AX``)::
+
+        {"XMEM": {"price": "250.00", "currency": "USD", "high_since": "300.00"}}
+
+    ``high_since`` is optional; without it the peak is seeded the way a
+    source with no history endpoint seeds it. A symbol absent from the table
+    is None, so it becomes a data gap exactly as an unresolvable live symbol
+    would - never a price.
+    """
+    name = "static"
+
+    def __init__(self, table: dict):
+        self._table = table
+
+    @classmethod
+    def from_file(cls, path) -> "StaticSource":
+        with open(path) as handle:
+            return cls(json.load(handle))
+
+    def get_latest(self, symbol: str) -> Quote | None:
+        row = self._table.get(symbol)
+        if not isinstance(row, dict):
+            return None
+        price = _decimal(row.get("price"))
+        if price is None:
+            return None
+        return Quote(symbol, price, str(row.get("currency", "")), self.name)
+
+    def get_high_since(self, symbol: str, since: dt.date) -> Decimal | None:
+        row = self._table.get(symbol)
+        if not isinstance(row, dict):
+            return None
+        return _decimal(row.get("high_since"))
+
+
+def fetch_high_since(symbol: str, since: dt.date, sources: list) -> Decimal | None:
+    """First source that can supply a high since `since` wins; None if none can.
+
+    Not every source offers one - Finnhub's free tier has no history
+    endpoint - so sources without the method are stepped over, not called.
+    """
+    for source in sources:
+        getter = getattr(source, "get_high_since", None)
+        if getter is None:
+            continue
+        high = getter(symbol, since)
+        if high is not None:
+            return high
+    return None
+
+
+def fetch_prices(symbols: list[str], sources: list[PriceSource]) -> PriceResult:
+    quotes: dict[str, Quote] = {}
+    gaps: list[str] = []
+    for symbol in symbols:
+        for source in sources:
+            quote = source.get_latest(symbol)
+            if quote is not None:
+                quotes[symbol] = quote
+                break
+        else:
+            gaps.append(symbol)
+    return PriceResult(quotes=quotes, gaps=gaps)

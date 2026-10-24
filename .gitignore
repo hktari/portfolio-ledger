@@ -1,0 +1,29 @@
+# Secrets
+.env
+.env.*
+
+# Python
+__pycache__/
+.pytest_cache/
+.venv/
+*.egg-info/
+dist/
+
+# Your real portfolios stay out of the public repository. Only the made-up
+# sample is tracked. In a PRIVATE fork that runs the nightly workflow, delete
+# these lines so ledgers and scan state can be committed (see README).
+portfolios/*
+!portfolios/sample/
+
+# Scan output, regenerated every run. The .gitkeep files keep the folders.
+state/*
+!state/.gitkeep
+portfolios/*/state/*
+portfolios/*/reviews/*
+!portfolios/*/state/.gitkeep
+!portfolios/*/reviews/.gitkeep
+# The downloaded Flex statement holds account data. Never commit it, private
+# fork or not.
+portfolios/*/state/flex_latest.xml
+scan-*.log
+scan-codes.txt

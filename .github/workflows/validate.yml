@@ -1,0 +1,38 @@
+name: validate
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --dev
+      - name: Run tests (offline)
+        run: uv run pytest -v
+      - name: Run the sample portfolio end to end (offline)
+        shell: bash
+        run: |
+          set +e
+          uv run portfolio-ledger --portfolio sample \
+            --flex-xml portfolios/sample/sample-flex.xml \
+            --prices-json portfolios/sample/sample-prices.json --no-email
+          code=$?
+          # The sample is built to fire, so 1 is success; 0 or 2 is a regression.
+          test "$code" -eq 1
+      - name: Validate every ledger and declared-holdings file parses
+        run: |
+          uv run python -c "
+          from pathlib import Path
+          from portfolio_ledger.holdings import load_holdings
+          from portfolio_ledger.ledger import load_ledger
+          from portfolio_ledger.portfolio import discover
+          portfolios = discover(Path('portfolios'))
+          assert portfolios, 'no portfolios discovered - check the layout'
+          for p in portfolios:
+              entries = load_ledger(p.root / 'ledger')
+              book = load_holdings(p.root / 'holdings.yml')
+              declared = len(book.holdings) if book else 0
+              print(f'{p.name}: {len(entries)} ledger entries, {declared} declared')
+          "

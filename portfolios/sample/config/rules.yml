@@ -1,0 +1,39 @@
+# Thresholds for the sample portfolio. Every number the scan judges against
+# lives here, never in code: it is the account holder's risk tolerance.
+
+sizing:
+  # Sizing bands are derived from live equity NAV on every run:
+  #   natural = NAV / target_count   (10% each at 10 positions)
+  #   floor   = natural * floor_mult (5%)
+  #   cap     = natural * cap_mult   (20%)
+  target_count: 10
+  floor_mult: 0.5
+  cap_mult: 2.0
+
+triggers:
+  risk_limit_pct: -25   # P&L against real cost basis
+  trailing_pct: -25     # drop from the highest close since the position opened
+  profit_target: null   # deliberately off: the scan raises reviews, not sells
+  renotify_pct: 10      # a latched trigger speaks again only 10 points worse
+
+harvest:
+  unlock_nav_eur: 100000
+  target_monthly_eur: 300
+  withdrawal_rate: 0.04
+
+notify:
+  # Placeholders. Put your own addresses here, or set NOTIFY_FROM, NOTIFY_TO
+  # and NOTIFY_RESEND_FROM in the environment (the environment wins).
+  from: scanner@example.com        # SMTP sender (fallback channel)
+  resend_from: alerts@example.com  # a sender verified on Resend (primary)
+  to: you@example.com
+
+prices:
+  primary: yahoo
+  fallback_us: finnhub
+
+# Optional: thresholds for positions held outside IBKR, declared in
+# holdings.yml next to portfolio.yml. Required as soon as that file exists.
+# holdings:
+#   stale_after_days: 30
+#   max_weight_pct: 30

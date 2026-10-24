@@ -1,0 +1,17 @@
+<FlexQueryResponse queryName="Test" type="AF">
+<FlexStatements count="1">
+<FlexStatement accountId="TESTACCT" fromDate="2026-09-01" toDate="2026-09-26" period="LastMonth" whenGenerated="2026-09-27;120000">
+<EquitySummaryInBase>
+<EquitySummaryByReportDateInBase reportDate="2026-09-26" cash="65.00" stock="1500.00" total="1340.00" />
+</EquitySummaryInBase>
+<OpenPositions>
+<OpenPosition side="Long" assetCategory="STK" accountId="TESTACCT" currency="USD" fxRateToBase="0.9" reportDate="2026-09-26" symbol="XMEM" description="MEMORY CO" conid="1001" position="3" markPrice="250.00" positionValue="750.00" costBasisPrice="200.00" costBasisMoney="600.00" levelOfDetail="SUMMARY" listingExchange="NASDAQ" openDateTime="2026-03-02;09:30:00" />
+<OpenPosition side="Long" assetCategory="STK" accountId="TESTACCT" currency="AUD" fxRateToBase="0.6" reportDate="2026-09-26" symbol="XDRN" description="DRONE CO LTD" conid="1002" position="500" markPrice="2.00" positionValue="1000.00" costBasisPrice="3.00" costBasisMoney="1500.00" levelOfDetail="SUMMARY" listingExchange="ASX" openDateTime="2026-04-11;10:00:00" />
+</OpenPositions>
+<ConversionRates>
+<ConversionRate reportDate="2026-09-26" fromCurrency="USD" toCurrency="EUR" rate="0.9" />
+<ConversionRate reportDate="2026-09-26" fromCurrency="AUD" toCurrency="EUR" rate="0.6" />
+</ConversionRates>
+</FlexStatement>
+</FlexStatements>
+</FlexQueryResponse>

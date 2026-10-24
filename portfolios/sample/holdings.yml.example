@@ -1,0 +1,13 @@
+# Positions held outside IBKR (e.g. crypto on an exchange). Rename to
+# holdings.yml to use, and add a `holdings:` block to config/rules.yml.
+# They count toward NAV but are reported, not judged: no equity trigger fires
+# on them. Quantities are hand-kept, so `as_of` is required and the scan says
+# so when it gets older than `stale_after_days`.
+as_of: 2026-10-20
+positions:
+  - ticker: CRYPTO:XCN
+    quantity: "0.5"
+    quote_symbol: XCN-USD
+    currency: USD
+    theme: Crypto
+    cost_basis_price: "40000"

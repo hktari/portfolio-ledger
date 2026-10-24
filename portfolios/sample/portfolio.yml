@@ -1,0 +1,17 @@
+# Identity and wiring only. Thresholds live in config/rules.yml.
+#
+# A made-up portfolio. Every company, ticker, quantity and price under this
+# directory is invented, so the scan can be run end to end offline:
+#
+#   uv run portfolio-ledger --portfolio sample \
+#     --flex-xml portfolios/sample/sample-flex.xml \
+#     --prices-json portfolios/sample/sample-prices.json --no-email
+#
+# `enabled: false` keeps it out of the nightly workflow, which loops over
+# enabled portfolios only. A direct run like the one above ignores the flag.
+enabled: false
+ibkr:
+  # The *names* of the env vars holding the Flex credentials - never the
+  # values. Set the secrets under these names in your CI.
+  token_env: IBKR_FLEX_TOKEN_SAMPLE
+  query_id_env: IBKR_FLEX_QUERY_ID_SAMPLE

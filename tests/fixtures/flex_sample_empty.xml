@@ -1,0 +1,14 @@
+<FlexQueryResponse queryName="Test" type="AF">
+<FlexStatements count="1">
+<FlexStatement accountId="TESTACCT" fromDate="2026-09-01" toDate="2026-09-26" period="LastMonth" whenGenerated="2026-09-27;120000">
+<EquitySummaryInBase>
+<EquitySummaryByReportDateInBase reportDate="2026-09-26" cash="0" stock="0" total="0" />
+</EquitySummaryInBase>
+<OpenPositions>
+</OpenPositions>
+<ConversionRates>
+<ConversionRate reportDate="2026-09-26" fromCurrency="USD" toCurrency="EUR" rate="0.9" />
+</ConversionRates>
+</FlexStatement>
+</FlexStatements>
+</FlexQueryResponse>
