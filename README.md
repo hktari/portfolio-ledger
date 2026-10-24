@@ -173,7 +173,7 @@ variables and the optional `NOTIFY_*` overrides.
 
 ## Paid companion
 
-A paid companion is available as a pre-order: a Claude Code setup prompt,
+There is also a paid companion: a Claude Code setup prompt,
 skills for research ingest, reviews and order drafting, a guided IBKR setup,
 and support. https://tech.bostjankamnik.com/portfolio-manager
 
