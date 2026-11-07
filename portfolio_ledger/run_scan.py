@@ -19,13 +19,14 @@ from portfolio_ledger.ledger import load_ledger
 from portfolio_ledger.notify import deliver, render_alert
 from portfolio_ledger.pricefeed import (
     FinnhubSource, StaticSource, YahooSource, fetch_closes, fetch_high_since, fetch_prices,
-    yahoo_symbol,
+    fetch_splits, yahoo_symbol,
 )
 from portfolio_ledger.portfolio import load as load_portfolio
 from portfolio_ledger.rules import load_rules
 from portfolio_ledger.scan import (
     MANUAL_PROVENANCE, MOVE, currency_mismatch, evaluate, update_peaks,
 )
+from portfolio_ledger.splits import apply_splits, load_book, save_book
 
 
 def load_peaks(path: Path) -> dict[str, str]:
@@ -285,9 +286,17 @@ def main(argv=None, root: Path | None = None) -> int:
 
         peaks_path = pdir / "state" / "peaks.json"
         anchors_path = pdir / "state" / "peak_anchors.json"
+        splits_path = pdir / "state" / "splits.json"
+        # Before seeding: a peak re-anchored below comes from Yahoo's history,
+        # which is already split-adjusted, so it must replace the scaled value.
+        adjusted = apply_splits(
+            snapshot, ledger, load_peaks(peaks_path), verified, load_book(splits_path),
+            lambda p, since: fetch_splits(symbol_for[p.symbol], since, sources), today,
+        )
+        snapshot, ledger = adjusted.snapshot, adjusted.ledger
         # Seed before evaluating, or the trailing tripwire is inert on a cold start.
         peaks, anchors, seeded_from_price = seed_peaks(
-            load_peaks(peaks_path), load_anchors(anchors_path), snapshot.positions,
+            adjusted.peaks, load_anchors(anchors_path), snapshot.positions,
             verified,
             lambda p, since: fetch_high_since(symbol_for[p.symbol], since, sources),
         )
@@ -309,7 +318,7 @@ def main(argv=None, root: Path | None = None) -> int:
         previous_state = load_state(state_path)
         result = evaluate(snapshot, prices, ledger, peaks, rules, today,
                           previous_state=previous_state, declared=declared,
-                          histories=histories)
+                          histories=histories, notices=adjusted.triggers)
 
         # Use the scan's own NAV: recomputing from evidence would silently drop
         # unpriced positions and report a different figure than the bands used.
@@ -325,6 +334,7 @@ def main(argv=None, root: Path | None = None) -> int:
              if p.symbol in verified},
         ), peaks_path)
         save_peaks(anchors, anchors_path)
+        save_book(adjusted.book, splits_path)
         # Append-only: last_scan.json is overwritten every run, so a move
         # nobody looked at that week would otherwise be gone by the next one.
         fired_moves = [t.detail for t in result.triggers if t.kind == MOVE]

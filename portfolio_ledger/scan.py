@@ -28,6 +28,7 @@ STALE_HOLDINGS = "stale_holdings"
 TAKE_PROFIT = "take_profit"
 HEALTH_FACTOR = "health_factor"
 MOVE = "move"
+SPLIT = "split"
 
 # Mirrors portfolio_ledger.holdings.MANUAL. Duplicated deliberately: holdings.py
 # imports currency_mismatch from this module, so importing back would cycle.
@@ -225,7 +226,8 @@ def _judge_move(holding, record: dict, closes, benchmark, move_rules,
 
 def evaluate(snapshot, prices: PriceResult, ledger: dict, peaks: dict,
              rules, today: dt.date, previous_state: dict | None = None,
-             declared=None, histories: dict | None = None) -> ScanResult:
+             declared=None, histories: dict | None = None,
+             notices: list[Trigger] | None = None) -> ScanResult:
     """Evaluate the book against the rules and return everything the scan reports.
 
     `declared` is an optional valued book of positions held outside IBKR
@@ -234,8 +236,10 @@ def evaluate(snapshot, prices: PriceResult, ledger: dict, peaks: dict,
 
     `histories` maps a ledgered declared ticker, and the move benchmark's quote
     symbol, to its daily closes. Only consulted when rules.holdings.moves is set.
+
+    `notices` are triggers decided before evaluation, reported with the rest.
     """
-    triggers: list[Trigger] = []
+    triggers: list[Trigger] = list(notices or [])
     evidence: list[dict] = []
     gaps: list[str] = list(prices.gaps)
     histories = histories or {}

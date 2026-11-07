@@ -157,3 +157,16 @@ def test_target_parses_as_an_upper_limit(tmp_path):
     text = VALID.replace("target: null", 'target: { op: ">=", value: 5.25 }')
     e = parse_entry(write(tmp_path, text))
     assert e.target == Limit(">=", Decimal("5.25"))
+
+
+def test_split_adjusted_through_is_optional_and_parsed(tmp_path):
+    assert parse_entry(write(tmp_path, VALID)).split_adjusted_through is None
+    text = VALID.replace("wiki:", "split_adjusted_through: 2026-11-19\nwiki:")
+    entry = parse_entry(write(tmp_path, text))
+    assert entry.split_adjusted_through == dt.date(2026, 11, 19)
+
+
+def test_a_bad_split_adjusted_through_is_refused(tmp_path):
+    text = VALID.replace("wiki:", "split_adjusted_through: soon\nwiki:")
+    with pytest.raises(LedgerError, match="split_adjusted_through"):
+        parse_entry(write(tmp_path, text))

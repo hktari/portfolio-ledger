@@ -57,6 +57,8 @@ class LedgerEntry:
     wiki: str | None
     thesis: str
     path: Path
+    # Splits up to this date are already in `stop` and `target`. See splits.py.
+    split_adjusted_through: dt.date | None = None
 
 
 def _split_frontmatter(text: str, path: Path) -> tuple[dict, str]:
@@ -114,6 +116,15 @@ def _stale_after(raw, path: Path) -> StaleAfter:
     return StaleAfter(date=date, event=event or None)
 
 
+def _split_adjusted_through(raw, path: Path) -> dt.date | None:
+    if raw is None:
+        return None
+    try:
+        return dt.date.fromisoformat(str(raw))
+    except ValueError as exc:
+        raise LedgerError(f"{path}: split_adjusted_through is not a date: {raw!r}") from exc
+
+
 def parse_entry(path: Path) -> LedgerEntry:
     meta, body = _split_frontmatter(path.read_text(), path)
 
@@ -149,6 +160,8 @@ def parse_entry(path: Path) -> LedgerEntry:
         wiki=meta.get("wiki"),
         thesis=body,
         path=path,
+        split_adjusted_through=_split_adjusted_through(
+            meta.get("split_adjusted_through"), path),
     )
 
 

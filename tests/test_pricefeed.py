@@ -11,6 +11,7 @@ from portfolio_ledger.pricefeed import (
     YahooSource,
     fetch_high_since,
     fetch_prices,
+    fetch_splits,
     yahoo_symbol,
 )
 
@@ -294,3 +295,70 @@ def test_static_source_closes():
 def test_static_source_closes_ignores_a_malformed_history():
     from portfolio_ledger.pricefeed import StaticSource
     assert StaticSource({"X": {"closes": "nope"}}).get_closes("X", 10) is None
+
+
+YAHOO_SPLITS = {"chart": {"result": [{"events": {"splits": {
+    "1763559000": {"date": 1763559000, "numerator": 8.0, "denominator": 1.0,
+                   "splitRatio": "8:1"},
+    "1718026200": {"date": 1718026200, "numerator": 1.0, "denominator": 10.0,
+                   "splitRatio": "1:10"},
+}}}]}}
+
+
+def test_splits_are_read_as_new_shares_per_old_oldest_first():
+    src = YahooSource(fetch_json=lambda url: YAHOO_SPLITS)
+    splits = src.get_splits("XMEM", SINCE)
+    assert [(s.ex_date, s.ratio) for s in splits] == [
+        (dt.date(2024, 6, 10), Decimal("0.1")),
+        (dt.date(2025, 11, 19), Decimal(8)),
+    ]
+
+
+def test_splits_are_requested_from_the_given_date():
+    seen = {}
+
+    def capture(url):
+        seen["url"] = url
+        return YAHOO_SPLITS
+
+    YahooSource(fetch_json=capture).get_splits("XMEM", SINCE)
+    assert f"period1={calendar.timegm(SINCE.timetuple())}" in seen["url"]
+    assert "events=splits" in seen["url"]
+
+
+def test_no_split_is_an_empty_list_not_a_failure():
+    payload = {"chart": {"result": [{"meta": {}}]}}
+    assert YahooSource(fetch_json=lambda url: payload).get_splits("XMEM", SINCE) == []
+
+
+def test_a_failed_split_lookup_is_none():
+    def boom(url):
+        raise OSError("down")
+
+    assert YahooSource(fetch_json=boom).get_splits("XMEM", SINCE) is None
+    assert YahooSource(fetch_json=lambda url: YAHOO_EMPTY).get_splits("XMEM", SINCE) is None
+
+
+def test_sources_without_split_data_are_stepped_over():
+    class NoSplits:
+        pass
+
+    class Failing:
+        def get_splits(self, symbol, since):
+            return None
+
+    assert fetch_splits("XMEM", SINCE, [NoSplits(), Failing()]) is None
+    assert fetch_splits("XMEM", SINCE, [NoSplits(), YahooSource(
+        fetch_json=lambda url: {"chart": {"result": [{}]}})]) == []
+
+
+def test_static_source_splits():
+    from portfolio_ledger.pricefeed import Split, StaticSource
+    source = StaticSource({
+        "XMEM": {"price": "62.50", "splits": [{"ex_date": "2026-11-19", "ratio": "8"}]},
+        "XDRN.AX": {"price": "2.00"},
+    })
+    assert source.get_splits("XMEM", SINCE) == [Split(dt.date(2026, 11, 19), Decimal(8))]
+    # No "splits" key means none happened, which is an answer, not a failed lookup.
+    assert source.get_splits("XDRN.AX", SINCE) == []
+    assert source.get_splits("UNKNOWN", SINCE) is None

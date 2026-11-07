@@ -8,9 +8,9 @@ import pytest
 from portfolio_ledger import run_scan
 from portfolio_ledger.fetch_flex import Position
 from portfolio_ledger.portfolio import MANIFEST
-from portfolio_ledger.pricefeed import PriceResult, Quote
+from portfolio_ledger.pricefeed import PriceResult, Quote, Split
 from portfolio_ledger.run_scan import load_peaks, save_peaks, seed_peaks, write_state
-from portfolio_ledger.scan import RISK_LIMIT, ScanResult, Trigger
+from portfolio_ledger.scan import RISK_LIMIT, SPLIT, TRIPWIRE, ScanResult, Trigger
 from tests.conftest import rules_without_holdings
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -176,6 +176,40 @@ def test_state_records_the_fallback_seeded_tickers(tmp_path):
     path = tmp_path / "last_scan.json"
     write_state(result, path, dt.date(2026, 9, 29), Decimal("1"), peaks_seeded=["X:A"])
     assert json.loads(path.read_text())["peaks_seeded"] == ["X:A"]
+
+
+def test_a_split_reaches_the_scan_restated_end_to_end(monkeypatch, tmp_path):
+    """The night after a 4-for-1: the fixture's Flex statement is pre-split and
+    the quote is post-split. Unhandled, 62.50 sits under the 150 stop, far under
+    the 300 peak, and the position reads as three quarters gone."""
+    monkeypatch.setattr(run_scan, "fetch_prices", lambda symbols, sources: PriceResult(
+        quotes={"XMEM": Quote("XMEM", Decimal("62.50"), "USD", "fake"),
+                "XDRN.AX": Quote("XDRN.AX", Decimal("2.00"), "AUD", "fake")},
+        gaps=[]))
+    monkeypatch.setattr(run_scan, "fetch_high_since", lambda symbol, since, sources: None)
+    monkeypatch.setattr(run_scan, "fetch_splits", lambda symbol, since, sources: (
+        [Split(dt.date.today(), Decimal(4))] if symbol == "XMEM" else []))
+
+    root = make_root(tmp_path)
+    state = portfolio_dir(root) / "state"
+    (state / "peaks.json").write_text(json.dumps({"NASDAQ:XMEM": "300"}))
+    (state / "peak_anchors.json").write_text(json.dumps({"NASDAQ:XMEM": "2026-03-02"}))
+    (state / "splits.json").write_text(
+        json.dumps({"NASDAQ:XMEM": {"since": "2026-03-02", "applied": []}}))
+
+    run_scan.main(["--portfolio", "test",
+                   "--flex-xml", str(FIXTURES / "flex_sample_balanced.xml"), "--no-email"],
+                  root=root)
+
+    data = json.loads((state / "last_scan.json").read_text())
+    xmem = next(row for row in data["evidence"] if row["ticker"] == "NASDAQ:XMEM")
+    kinds = {t["kind"] for t in data["triggers"] if t["ticker"] == "NASDAQ:XMEM"}
+    assert TRIPWIRE not in kinds
+    assert SPLIT in kinds
+    assert Decimal(xmem["from_peak_pct"]) == Decimal("-16.7")
+    assert Decimal(xmem["value_base"]) == pytest.approx(Decimal("675"), abs=Decimal("1"))
+    assert Decimal(json.loads((state / "peaks.json").read_text())["NASDAQ:XMEM"]) == Decimal(75)
+    assert json.loads((state / "splits.json").read_text())["NASDAQ:XMEM"]["applied"]
 
 
 def test_an_empty_book_is_a_failure_not_a_clean_day(monkeypatch, capsys, tmp_path):

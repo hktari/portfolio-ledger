@@ -35,6 +35,13 @@ class Quote:
     source: str
 
 
+@dataclass(frozen=True)
+class Split:
+    ex_date: dt.date
+    # New shares per old: 8 for an 8-for-1, 0.1 for a 1-for-10 reverse split.
+    ratio: Decimal
+
+
 class PriceSource(Protocol):
     name: str
 
@@ -198,6 +205,31 @@ class YahooSource:
         except Exception:
             return None
 
+    def get_splits(self, symbol: str, since: dt.date) -> list[Split] | None:
+        """Splits since `since`, oldest first. [] is none; None is a failed lookup."""
+        start = calendar.timegm(since.timetuple())
+        end = calendar.timegm((dt.date.today() + dt.timedelta(days=1)).timetuple())
+        url = (
+            "https://query1.finance.yahoo.com/v8/finance/chart/"
+            f"{symbol}?interval=1d&period1={start}&period2={end}&events=splits"
+        )
+        try:
+            payload = self._fetch(url)
+            results = (payload.get("chart") or {}).get("result")
+            if not results:
+                return None
+            events = (results[0].get("events") or {}).get("splits") or {}
+            splits = [
+                Split(
+                    dt.datetime.fromtimestamp(row["date"], dt.timezone.utc).date(),
+                    Decimal(str(row["numerator"])) / Decimal(str(row["denominator"])),
+                )
+                for row in events.values()
+            ]
+            return sorted(splits, key=lambda split: split.ex_date)
+        except Exception:
+            return None
+
 
 class FinnhubSource:
     name = "finnhub"
@@ -232,6 +264,9 @@ class StaticSource:
     ``closes`` is optional too, a ``{"YYYY-MM-DD": "price"}`` daily history
     that backs the move check on a ledgered declared coin; ``days`` is
     ignored, the table holds what it holds.
+
+    ``splits`` is optional as well, ``[{"ex_date": "YYYY-MM-DD", "ratio": "8"}]``
+    with ratio the new shares per old; absent means no split.
 
     ``high_since`` is optional; without it the peak is seeded the way a
     source with no history endpoint seeds it. A symbol absent from the table
@@ -278,6 +313,24 @@ class StaticSource:
             return None
         return closes or None
 
+    def get_splits(self, symbol: str, since: dt.date) -> list[Split] | None:
+        """The symbol's ``splits`` table, oldest first and from `since` on.
+
+        Absent means none happened ([]), not a failed lookup: a static table
+        either lists a split or there was none. A symbol not in the table, or
+        a malformed entry, is None.
+        """
+        row = self._table.get(symbol)
+        if not isinstance(row, dict):
+            return None
+        try:
+            splits = [Split(dt.date.fromisoformat(item["ex_date"]),
+                            Decimal(str(item["ratio"])))
+                      for item in row.get("splits") or ()]
+        except (TypeError, ValueError, KeyError, ArithmeticError):
+            return None
+        return sorted((s for s in splits if s.ex_date >= since), key=lambda s: s.ex_date)
+
 
 def fetch_high_since(symbol: str, since: dt.date, sources: list) -> Decimal | None:
     """First source that can supply a high since `since` wins; None if none can.
@@ -305,6 +358,19 @@ def fetch_closes(symbol: str, days: int, sources: list) -> dict[dt.date, Decimal
         closes = getter(symbol, days)
         if closes:
             return closes
+    return None
+
+
+def fetch_splits(symbol: str, since: dt.date, sources: list) -> list[Split] | None:
+    """First source that answers wins, an empty answer included; None if none
+    does. Sources without the method are stepped over, as in fetch_high_since."""
+    for source in sources:
+        getter = getattr(source, "get_splits", None)
+        if getter is None:
+            continue
+        splits = getter(symbol, since)
+        if splits is not None:
+            return splits
     return None
 
 

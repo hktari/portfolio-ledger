@@ -173,6 +173,26 @@ history with `python -m portfolio_ledger.moves --portfolio <name> --ticker
 <TICKER>` (`--root`, and `--prices-json` for a table with a `closes` history
 per symbol).
 
+### Stock splits
+
+A split moves the price but not the stops, targets and peaks stored in
+absolute terms, and the night after one the broker statement can still hold
+the pre-split position. Left alone that reads as a crash. Splits are found
+from Yahoo (a `--prices-json` table can list them under `"splits"`:
+`[{"ex_date": "2026-11-19", "ratio": "8"}]`, new shares per old) and
+restated in `portfolio_ledger/splits.py`:
+
+- the peak is scaled once, tracked in `state/splits.json`;
+- a pre-split position is restated to the quote's side of the split;
+- the ledger's `stop` and `target` are scaled in memory only, because the
+  ledger is hand-kept and the workflow commits nothing outside `state/` and
+  `reviews/`.
+
+One `split` alert gives the new levels. Write them into the ledger with
+`split_adjusted_through: <ex-date>` and the in-memory scaling stops. Tracking
+starts the first time a ticker is seen, so a split is only caught if that
+ticker was scanned before it happened.
+
 ## GitHub Actions
 
 - `validate.yml` runs the tests, the sample end to end, and parses every
