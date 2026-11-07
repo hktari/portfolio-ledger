@@ -611,3 +611,75 @@ def test_a_currency_mismatched_declared_quote_still_becomes_a_gap(monkeypatch, t
     assert data["gaps"].count("XCN-USD") == 1
     assert not any(r["ticker"] == "CRYPTO:XCN" for r in data["evidence"])
 
+
+HOLDINGS_LOAN = """
+loans:
+  - id: example-loan
+    lender: Example Lending Protocol
+    currency: USD
+    debt: "10000"
+    collateral:
+      - {ticker: CRYPTO:XCN, liquidation_threshold_pct: "78"}
+"""
+
+
+def _xcn_prices(monkeypatch):
+    monkeypatch.setattr(run_scan, "fetch_prices", lambda symbols, sources: PriceResult(
+        quotes={
+            "MU": Quote("MU", Decimal("1082.28"), "USD", "fake"),
+            "DRO.AX": Quote("DRO.AX", Decimal("1.61"), "AUD", "fake"),
+            "XCN-USD": Quote("XCN-USD", Decimal("60000"), "USD", "fake"),
+        },
+        gaps=[],
+    ))
+    monkeypatch.setattr(run_scan, "fetch_high_since", lambda symbol, since, sources: None)
+
+
+def test_a_loan_nets_nav_and_reaches_the_state(monkeypatch, tmp_path):
+    """0.5 XCN at 60000 against 10000 owed at a 78% threshold: health factor
+    2.34. The state carries the debt so a reader can show it as a liability."""
+    root = make_root(tmp_path)
+    pdir = portfolio_dir(root)
+    (pdir / "holdings.yml").write_text(
+        HOLDINGS_BTC.format(as_of=dt.date.today().isoformat()) + HOLDINGS_LOAN)
+    rules_path = pdir / "config" / "rules.yml"
+    rules_path.write_text(rules_path.read_text() + HOLDINGS_RULES
+                          + "  min_health_factor: 2.5\n")
+    _xcn_prices(monkeypatch)
+
+    run_scan.main(["--portfolio", "test",
+                   "--flex-xml", str(FIXTURES / "flex_sample_balanced.xml"), "--no-email"],
+                  root=root)
+
+    data = json.loads((pdir / "state" / "last_scan.json").read_text())
+    loan = data["loans"][0]
+    assert loan["id"] == "example-loan"
+    assert loan["health_factor"] == "2.34"
+    debt = Decimal(loan["debt_base"])
+    assert Decimal(data["nav_debt_eur"]) == debt
+    coin = Decimal(next(r for r in data["evidence"]
+                        if r["ticker"] == "CRYPTO:XCN")["value_base"])
+    # nav = equity + coin - debt, to the cent the evidence was rounded to.
+    assert abs(Decimal(data["nav_eur"])
+               - (Decimal(data["nav_equity_eur"]) + coin - debt)) < Decimal("0.01")
+    assert any(t["kind"] == "health_factor" for t in data["triggers"])
+
+
+def test_loans_without_a_min_health_factor_choice_is_exit_2(monkeypatch, tmp_path, capsys):
+    """A book that borrows must say what health factor it tolerates, or say
+    null on purpose. Silence would be an alert threshold decided in code."""
+    root = make_root(tmp_path)
+    pdir = portfolio_dir(root)
+    (pdir / "holdings.yml").write_text(
+        HOLDINGS_BTC.format(as_of=dt.date.today().isoformat()) + HOLDINGS_LOAN)
+    rules_path = pdir / "config" / "rules.yml"
+    rules_path.write_text(rules_path.read_text() + HOLDINGS_RULES)
+    _xcn_prices(monkeypatch)
+
+    exit_code = run_scan.main(
+        ["--portfolio", "test",
+         "--flex-xml", str(FIXTURES / "flex_sample_balanced.xml"), "--no-email"],
+        root=root,
+    )
+    assert exit_code == 2
+    assert "min_health_factor" in capsys.readouterr().err

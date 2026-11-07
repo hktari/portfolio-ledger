@@ -115,6 +115,11 @@ def write_state(result, path: Path, today: dt.date, nav: Decimal,
         # Equities only - the figure the sizing bands came from. Separate
         # because target_count counts equities.
         "nav_equity_eur": str(nav if nav_equity is None else nav_equity),
+        # Owed against declared holdings, already subtracted from nav_eur.
+        # Reported separately so a reader can add it back to the declared
+        # sleeve and list the coins and the loan each once, on their own side.
+        "nav_debt_eur": str(result.nav_debt),
+        "loans": result.loans,
         "gaps": result.gaps,
         # Tickers whose peak had to be seeded from today's price: their
         # trailing tripwire is suppressed until a real high accumulates.
@@ -195,6 +200,15 @@ def main(argv=None, root: Path | None = None) -> int:
                 f"{pdir / 'config' / 'rules.yml'} has no 'holdings:' block - add "
                 "stale_after_days and max_weight_pct rather than letting the scan "
                 "guess at them"
+            )
+        # The same rule for a loan's alert floor: a book that borrows must
+        # state the health factor it tolerates, or write null on purpose.
+        if (declared_book is not None and declared_book.loans
+                and not rules.holdings.min_health_factor_declared):
+            raise HoldingsError(
+                f"{pdir / 'holdings.yml'} declares a loan but "
+                f"{pdir / 'config' / 'rules.yml'} sets no holdings.min_health_factor - "
+                "set the floor, or null to report the loan without alerting"
             )
 
         if args.prices_json:

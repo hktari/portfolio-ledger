@@ -32,6 +32,7 @@ from portfolio_ledger.scan import currency_mismatch
 MANUAL = "manual"
 
 REQUIRED_FIELDS = ("quote_symbol", "currency", "theme")
+LOAN_REQUIRED_FIELDS = ("lender", "currency", "debt", "collateral")
 
 
 class HoldingsError(Exception):
@@ -55,9 +56,38 @@ class DeclaredHolding:
 
 
 @dataclass(frozen=True)
+class Collateral:
+    ticker: str
+    # The pledged amount, when only part of the declared holding is posted.
+    # None pledges all of it.
+    quantity: Decimal | None
+    # The lender's own figure for this asset, in percent: the share of the
+    # collateral's value that counts toward the health factor. Declared, not
+    # looked up, because it is a governance parameter that changes.
+    liquidation_threshold_pct: Decimal
+
+
+@dataclass(frozen=True)
+class DeclaredLoan:
+    """A borrow secured on declared holdings, e.g. a stablecoin borrowed against
+    coins held outside IBKR.
+
+    The debt is hand-kept like the quantities beside it and shares the book's
+    `as_of`, so stale_holdings covers it too. A repaid loan is deleted from the
+    file, never left at zero.
+    """
+    id: str
+    lender: str
+    currency: str
+    debt: Decimal
+    collateral: tuple[Collateral, ...]
+
+
+@dataclass(frozen=True)
 class DeclaredBook:
     as_of: dt.date
     holdings: list[DeclaredHolding]
+    loans: tuple[DeclaredLoan, ...] = ()
 
 
 def _positive(value, field: str, where: str) -> Decimal:
@@ -140,7 +170,55 @@ def load_holdings(path: Path) -> DeclaredBook | None:
             "than leaving an empty one, so 'no declared holdings' has exactly "
             "one representation"
         )
-    return DeclaredBook(as_of=as_of, holdings=holdings)
+    loans = _loans(raw.get("loans") or [], {h.ticker: h for h in holdings}, path)
+    return DeclaredBook(as_of=as_of, holdings=holdings, loans=loans)
+
+
+def _loans(raw_loans, held: dict[str, DeclaredHolding], path: Path) -> tuple[DeclaredLoan, ...]:
+    loans: list[DeclaredLoan] = []
+    seen: set[str] = set()
+    for entry in raw_loans:
+        if not isinstance(entry, dict) or not entry.get("id"):
+            raise HoldingsError(f"{path}: a loan is missing 'id': {entry!r}")
+        loan_id = str(entry["id"])
+        where = f"{path}: loan {loan_id}"
+        if loan_id in seen:
+            raise HoldingsError(f"{where} is declared twice")
+        seen.add(loan_id)
+        for name in LOAN_REQUIRED_FIELDS:
+            if not entry.get(name):
+                raise HoldingsError(f"{where} is missing {name!r}")
+
+        collateral: list[Collateral] = []
+        for pledge in entry["collateral"]:
+            ticker = str((pledge or {}).get("ticker", ""))
+            # The health factor is computed from the declared position's live
+            # price. Collateral the book does not hold has no price, and
+            # leaving it out would understate the health factor silently.
+            if ticker not in held:
+                raise HoldingsError(
+                    f"{where}: collateral {ticker or pledge!r} is not a declared position")
+            pledged = pledge.get("quantity")
+            quantity = None if pledged is None else _positive(pledged, "quantity", where)
+            if quantity is not None and quantity > held[ticker].quantity:
+                raise HoldingsError(
+                    f"{where}: pledges {quantity} {ticker}, more than the "
+                    f"{held[ticker].quantity} declared")
+            threshold = _positive(pledge.get("liquidation_threshold_pct"),
+                                  "liquidation_threshold_pct", where)
+            if threshold > 100:
+                raise HoldingsError(
+                    f"{where}: liquidation_threshold_pct is a percentage, got {threshold}")
+            collateral.append(Collateral(ticker, quantity, threshold))
+
+        loans.append(DeclaredLoan(
+            id=loan_id,
+            lender=str(entry["lender"]),
+            currency=str(entry["currency"]),
+            debt=_positive(entry["debt"], "debt", where),
+            collateral=tuple(collateral),
+        ))
+    return tuple(loans)
 
 
 @dataclass(frozen=True)
@@ -171,13 +249,56 @@ class ValuedHolding:
 
 
 @dataclass(frozen=True)
+class ValuedLoan:
+    id: str
+    lender: str
+    currency: str
+    debt: Decimal
+    fx_rate_to_base: Decimal
+    collateral: tuple[Collateral, ...]
+    # Sum of each pledge's base value times its liquidation threshold. None
+    # when any pledged coin is unpriced: a health factor from part of the
+    # collateral would read worse than the truth, so it is unknown instead.
+    weighted_collateral_base: Decimal | None
+
+    @property
+    def debt_base(self) -> Decimal:
+        return self.debt * self.fx_rate_to_base
+
+    @property
+    def health_factor(self) -> Decimal | None:
+        """The usual definition: threshold-weighted collateral over debt.
+
+        Both legs are in the base currency, so the FX rate cancels whenever
+        collateral and debt share a currency, as USD-quoted coins against a
+        USD stablecoin do.
+        """
+        if self.weighted_collateral_base is None:
+            return None
+        return self.weighted_collateral_base / self.debt_base
+
+    @property
+    def liquidation_drop_pct(self) -> Decimal | None:
+        """How far every pledged coin can fall together before liquidation."""
+        hf = self.health_factor
+        if hf is None:
+            return None
+        return (1 - 1 / hf) * 100
+
+
+@dataclass(frozen=True)
 class ValuedBook:
     as_of: dt.date
     holdings: list[ValuedHolding]
+    loans: tuple[ValuedLoan, ...] = ()
 
     @property
     def value_base(self) -> Decimal:
         return sum((h.value_base for h in self.holdings), Decimal(0))
+
+    @property
+    def debt_base(self) -> Decimal:
+        return sum((loan.debt_base for loan in self.loans), Decimal(0))
 
 
 def fx_rate_for(conversion_rates: dict[str, Decimal], currency: str) -> Decimal:
@@ -240,4 +361,29 @@ def value_book(
             source=quote.source,
             cost_basis_price=holding.cost_basis_price,
         ))
-    return ValuedBook(as_of=book.as_of, holdings=valued), gaps
+
+    priced = {h.ticker: h for h in valued}
+    loans: list[ValuedLoan] = []
+    for loan in book.loans:
+        weighted: Decimal | None = Decimal(0)
+        for pledge in loan.collateral:
+            coin = priced.get(pledge.ticker)
+            if coin is None:
+                # Already a gap above, which breaks silence on its own.
+                weighted = None
+                break
+            quantity = coin.quantity if pledge.quantity is None else pledge.quantity
+            weighted += (quantity * coin.price * coin.fx_rate_to_base
+                         * pledge.liquidation_threshold_pct / 100)
+        loans.append(ValuedLoan(
+            id=loan.id,
+            lender=loan.lender,
+            currency=loan.currency,
+            debt=loan.debt,
+            # The debt is subtracted from NAV even when the collateral cannot
+            # be priced: it is owed either way.
+            fx_rate_to_base=fx_rate_for(conversion_rates, loan.currency),
+            collateral=loan.collateral,
+            weighted_collateral_base=weighted,
+        ))
+    return ValuedBook(as_of=book.as_of, holdings=valued, loans=tuple(loans)), gaps

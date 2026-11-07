@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from email.message import EmailMessage
 
-ORDER = ["no_price", "no_basis", "risk_limit", "tripwire", "take_profit",
+ORDER = ["health_factor", "no_price", "no_basis", "risk_limit", "tripwire", "take_profit",
          "concentration", "crypto_weight", "sub_scale", "staleness",
          "stale_holdings", "unledgered"]
 
@@ -126,12 +126,22 @@ def render_alert(result, nav: Decimal, today: dt.date,
     # Only when they differ. An alert that always printed two identical
     # figures would train the reader to skip both - and when they do differ,
     # which one the sizing bands came from is the whole point of the split.
+    debt = result.nav_debt
     if result.nav_equity and result.nav_equity != nav:
         lines.append(
             f"  of which equities: EUR {result.nav_equity:,.0f} "
             f"(sizing bands are derived from this figure); "
-            f"declared outside IBKR: EUR {nav - result.nav_equity:,.0f}"
+            f"declared outside IBKR: EUR {nav - result.nav_equity + debt:,.0f}"
         )
+    # NAV is net of these. Shown so the declared figure above reads as the
+    # coins' value and the gap between the two is accounted for.
+    for loan in result.loans:
+        hf = loan["health_factor"]
+        room = ("health factor unknown - collateral unpriced" if hf is None else
+                f"health factor {hf}, collateral can fall "
+                f"{Decimal(loan['liquidation_drop_pct']):.0f}% before liquidation")
+        lines.append(f"  less loan {loan['id']} ({loan['lender']}): "
+                     f"EUR {Decimal(loan['debt_base']):,.0f} - {room}")
     lines.append("")
 
     lines += _weights_section(result.evidence)

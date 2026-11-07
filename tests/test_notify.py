@@ -506,3 +506,21 @@ def test_an_equity_only_book_gets_one_weights_list_not_an_empty_crypto_one():
     body = render_alert(result, Decimal("20000"), TODAY)
     assert "NASDAQ:XMEM 12.6%" in body
     assert "crypto" not in body.lower()
+
+
+def test_a_loan_is_shown_between_the_gross_sleeve_and_the_net_nav():
+    """NAV is net of the loan, so the header must show what was subtracted -
+    otherwise the declared figure (nav - equity) reads as the coins' value."""
+    result = ScanResult(
+        triggers=[], evidence=[], gaps=[],
+        nav=Decimal("130000"), nav_equity=Decimal("100000"),
+        nav_debt=Decimal("10000"),
+        loans=[{"id": "example-loan", "lender": "Example Lending Protocol",
+                "currency": "USD", "debt": "11000",
+                "debt_base": "10000.00", "health_factor": "2.48",
+                "liquidation_drop_pct": "59.7"}],
+    )
+    body = render_alert(result, result.nav, dt.date(2026, 10, 29))
+    assert "declared outside IBKR: EUR 40,000" in body, "gross, before the loan"
+    assert "example-loan" in body and "10,000" in body
+    assert "2.48" in body and "60%" in body

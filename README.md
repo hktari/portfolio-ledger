@@ -153,6 +153,16 @@ Positions held outside IBKR (crypto on an exchange) can be declared in
 `holdings.yml` - see `portfolios/sample/holdings.yml.example`. They count
 toward NAV but no equity tripwire fires on them.
 
+A `loans:` block in the same file declares debt secured on those coins. NAV is
+net of it, `crypto_weight` is still measured on the gross sleeve, and the
+health factor (threshold-weighted collateral over debt) is recomputed from live
+prices every run. A `health_factor` alert fires below
+`holdings.min_health_factor` in `rules.yml`. A book that declares a loan must
+set that key, or set it to `null` to report the loan without alerting;
+otherwise the run exits 2. The lender is just a label, and the liquidation
+threshold per collateral asset is yours to declare. A repaid loan is deleted
+from the file, never left at zero.
+
 ## GitHub Actions
 
 - `validate.yml` runs the tests, the sample end to end, and parses every

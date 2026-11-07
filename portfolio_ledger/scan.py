@@ -25,6 +25,7 @@ NO_BASIS = "no_basis"
 CRYPTO_WEIGHT = "crypto_weight"
 STALE_HOLDINGS = "stale_holdings"
 TAKE_PROFIT = "take_profit"
+HEALTH_FACTOR = "health_factor"
 
 # Mirrors portfolio_ledger.holdings.MANUAL. Duplicated deliberately: holdings.py
 # imports currency_mismatch from this module, so importing back would cycle.
@@ -52,6 +53,10 @@ class ScanResult:
     # target_count counts equities, so a combined NAV would move the floor and
     # the cap and distort the equity sleeve's sizing discipline.
     nav_equity: Decimal = Decimal(0)
+    # Loans secured on declared holdings, already subtracted from `nav`.
+    nav_debt: Decimal = Decimal(0)
+    # One evidence row per loan: debt, health factor, room to liquidation.
+    loans: list[dict] = field(default_factory=list)
 
     @property
     def fired(self) -> bool:
@@ -163,7 +168,11 @@ def evaluate(snapshot, prices: PriceResult, ledger: dict, peaks: dict,
 
     nav_equity = sum(values.values(), Decimal(0))
     nav_declared = declared.value_base if declared is not None else Decimal(0)
-    nav_total = nav_equity + nav_declared
+    nav_debt = declared.debt_base if declared is not None else Decimal(0)
+    # Exposure: what the book holds, however it was paid for.
+    nav_gross = nav_equity + nav_declared
+    # What the book is worth: net of anything borrowed against the coins.
+    nav_total = nav_gross - nav_debt
     # Equity NAV only. target_count counts equities, so feeding the combined
     # figure in would raise the floor and the cap together - spurious
     # sub_scale alerts on equities while real equity concentration goes
@@ -399,8 +408,12 @@ def evaluate(snapshot, prices: PriceResult, ledger: dict, peaks: dict,
             evidence.append(record)
 
         if holdings_rules is not None:
-            if holdings_rules.max_weight_pct is not None and nav_total:
-                weight = nav_declared / nav_total * 100
+            # Against the gross book, not the net one. Borrowing to hold a
+            # coin does not shrink the exposure to it; dividing by the net
+            # figure would also make the weight rise as the debt grew, which
+            # reads as more crypto when it is only more leverage.
+            if holdings_rules.max_weight_pct is not None and nav_gross:
+                weight = nav_declared / nav_gross * 100
                 if weight > holdings_rules.max_weight_pct:
                     triggers.append(Trigger(
                         "DECLARED", CRYPTO_WEIGHT,
@@ -432,5 +445,35 @@ def evaluate(snapshot, prices: PriceResult, ledger: dict, peaks: dict,
                         {"as_of": declared.as_of.isoformat(), "age_days": str(age)},
                     ))
 
+    loans: list[dict] = []
+    for loan in (declared.loans if declared is not None else ()):
+        hf = loan.health_factor
+        drop = loan.liquidation_drop_pct
+        loans.append({
+            "id": loan.id,
+            "lender": loan.lender,
+            "currency": loan.currency,
+            "debt": str(loan.debt),
+            "debt_base": str(loan.debt_base.quantize(Decimal("0.01"))),
+            "health_factor": None if hf is None else str(hf.quantize(Decimal("0.01"))),
+            "liquidation_drop_pct": None if drop is None else str(drop.quantize(Decimal("0.1"))),
+        })
+        minimum = rules.holdings.min_health_factor if rules.holdings is not None else None
+        # Not latched, unlike stale_holdings: a loan near liquidation is a
+        # condition that worsens by the hour, not a fact that goes stale, so
+        # it repeats every run it holds. An unknown health factor fires
+        # nothing here - its unpriced collateral is already a gap.
+        if minimum is not None and hf is not None and hf < minimum:
+            triggers.append(Trigger(
+                loan.id, HEALTH_FACTOR,
+                f"{loan.id}: health factor {hf:.2f}, below the {minimum} floor - "
+                f"the collateral can fall {drop:.0f}% together before {loan.lender} "
+                "liquidates it",
+                {"health_factor": str(hf.quantize(Decimal("0.01"))),
+                 "min_health_factor": str(minimum),
+                 "liquidation_drop_pct": str(drop.quantize(Decimal("0.1")))},
+            ))
+
     return ScanResult(triggers=triggers, evidence=evidence,
-                      gaps=list(prices.gaps), nav=nav_total, nav_equity=nav_equity)
+                      gaps=list(prices.gaps), nav=nav_total, nav_equity=nav_equity,
+                      nav_debt=nav_debt, loans=loans)

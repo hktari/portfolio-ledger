@@ -85,6 +85,12 @@ class HoldingsRules:
     # Share of total NAV the declared sleeve may reach. None disables the
     # check rather than defaulting to a number nobody chose.
     max_weight_pct: Decimal | None
+    # Health factor below which a loan in holdings.yml alerts. None disables
+    # the alert. Optional here because most books borrow nothing, so the flag
+    # beside it records whether the key was written at all: run_scan refuses a
+    # book with loans whose rules made no choice, null included.
+    min_health_factor: Decimal | None = None
+    min_health_factor_declared: bool = False
 
 
 @dataclass(frozen=True)
@@ -114,6 +120,9 @@ def load_rules(path: Path) -> Rules:
         # takes a deliberate `max_weight_pct: null`.
         max_weight_pct=(None if raw_holdings["max_weight_pct"] is None
                         else _dec(raw_holdings["max_weight_pct"])),
+        min_health_factor=(None if raw_holdings.get("min_health_factor") is None
+                           else _dec(raw_holdings["min_health_factor"])),
+        min_health_factor_declared="min_health_factor" in raw_holdings,
     )
     return Rules(
         sizing=SizingRules(

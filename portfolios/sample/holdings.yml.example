@@ -11,3 +11,16 @@ positions:
     currency: USD
     theme: Crypto
     cost_basis_price: "40000"
+
+# Optional: debt secured on the positions above. Collateral must be a declared
+# position; omit `quantity` to pledge all of it. `liquidation_threshold_pct` is
+# the lender's own figure for that asset. With a loan declared, rules.yml must
+# set holdings.min_health_factor (a number, or null to report without alerting).
+# A repaid loan is deleted, not left at zero.
+loans:
+  - id: example-loan
+    lender: Example Lending Protocol
+    currency: USD
+    debt: "6000"
+    collateral:
+      - {ticker: CRYPTO:XCN, liquidation_threshold_pct: "70"}
