@@ -660,8 +660,8 @@ loans:
 def _xcn_prices(monkeypatch):
     monkeypatch.setattr(run_scan, "fetch_prices", lambda symbols, sources: PriceResult(
         quotes={
-            "MU": Quote("MU", Decimal("1082.28"), "USD", "fake"),
-            "DRO.AX": Quote("DRO.AX", Decimal("1.61"), "AUD", "fake"),
+            "XMEM": Quote("XMEM", Decimal("250.00"), "USD", "fake"),
+            "XDRN.AX": Quote("XDRN.AX", Decimal("2.00"), "AUD", "fake"),
             "XCN-USD": Quote("XCN-USD", Decimal("60000"), "USD", "fake"),
         },
         gaps=[],
@@ -688,6 +688,9 @@ def test_a_loan_nets_nav_and_reaches_the_state(monkeypatch, tmp_path):
     data = json.loads((pdir / "state" / "last_scan.json").read_text())
     loan = data["loans"][0]
     assert loan["id"] == "example-loan"
+    # The equities are priced now, so NAV is built from real values, not zeros.
+    assert not data["gaps"]
+    assert Decimal(data["nav_equity_eur"]) > 0
     assert loan["health_factor"] == "2.34"
     debt = Decimal(loan["debt_base"])
     assert Decimal(data["nav_debt_eur"]) == debt
