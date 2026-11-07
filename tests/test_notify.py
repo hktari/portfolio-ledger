@@ -6,7 +6,9 @@ import pytest
 from portfolio_ledger.notify import (
     ResendConfig, SmtpConfig, deliver, render_alert, send_email, send_via_resend,
 )
-from portfolio_ledger.scan import RISK_LIMIT, NO_PRICE, CRYPTO_WEIGHT, STALE_HOLDINGS, ScanResult, Trigger
+from portfolio_ledger.scan import (
+    RISK_LIMIT, NO_PRICE, CRYPTO_WEIGHT, STALE_HOLDINGS, TAKE_PROFIT, ScanResult, Trigger,
+)
 
 TODAY = dt.date(2026, 9, 29)
 
@@ -110,6 +112,18 @@ def test_a_kind_missing_from_ORDER_still_reaches_the_body():
     assert "Other" in body
     # every trigger counted in the subject must be visible in the body
     assert all(t.message in body for t in result.triggers)
+
+
+def test_take_profit_gets_its_own_section_not_other():
+    result = ScanResult(
+        triggers=[Trigger("NASDAQ:XMEM", TAKE_PROFIT,
+                          "NASDAQ:XMEM: price 265 reached target 260", {})],
+        evidence=[],
+        gaps=[],
+    )
+    body = render_alert(result, Decimal("100"), TODAY)
+    assert "## Take Profit" in body
+    assert "Other" not in body
 
 
 def test_send_email_uses_the_injected_transport():

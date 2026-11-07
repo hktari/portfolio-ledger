@@ -24,6 +24,7 @@ NO_PRICE = "no_price"
 NO_BASIS = "no_basis"
 CRYPTO_WEIGHT = "crypto_weight"
 STALE_HOLDINGS = "stale_holdings"
+TAKE_PROFIT = "take_profit"
 
 # Mirrors portfolio_ledger.holdings.MANUAL. Duplicated deliberately: holdings.py
 # imports currency_mismatch from this module, so importing back would cycle.
@@ -276,6 +277,20 @@ def evaluate(snapshot, prices: PriceResult, ledger: dict, peaks: dict,
                 f"{entry.stop.value} - momentum presumed broken, "
                 f"a thesis review of {ticker} is overdue",
                 {"price": str(price), "stop": str(entry.stop.value)},
+            ))
+
+        # Level-triggered on purpose, unlike every other price level here. The
+        # three answers - trim, close, hold and raise - each move the ledger's
+        # target (a close removes the position), so the ledger edit is what
+        # silences it. A latch would let one unanswered alert go quiet.
+        if entry.target and entry.target.is_breached(price):
+            record["target"] = str(entry.target.value)
+            triggers.append(Trigger(
+                ticker, TAKE_PROFIT,
+                f"{ticker}: price {price} reached target {entry.target.value} - "
+                "decide: trim, close, or hold and raise the target. A trim or "
+                "close realises a gain, see docs/TAX.md",
+                {"price": str(price), "target": str(entry.target.value)},
             ))
 
         peak = Decimal(peaks.get(ticker, "0"))

@@ -9,7 +9,7 @@ from portfolio_ledger import run_scan
 from portfolio_ledger.ledger import load_ledger
 from portfolio_ledger.pricefeed import StaticSource
 from portfolio_ledger.scan import (
-    CONCENTRATION, RISK_LIMIT, STALENESS, SUB_SCALE, TRIPWIRE,
+    CONCENTRATION, RISK_LIMIT, STALENESS, SUB_SCALE, TAKE_PROFIT, TRIPWIRE,
 )
 
 SAMPLE = Path(__file__).resolve().parent.parent / "portfolios" / "sample"
@@ -64,3 +64,23 @@ def test_the_sample_runs_offline_and_fires_all_five_tripwires(tmp_path, capsys):
     assert not quiet & {ticker for ticker, _ in fired}
     row = next(r for r in state["evidence"] if r["ticker"] == "NASDAQ:XMEM")
     assert row["status"] == "ok" and row["band"] == "normal"
+
+
+def test_sample_target_fires_take_profit(tmp_path):
+    """XGRD trades at 220 against a ledger target of 200: level-triggered."""
+    root = tmp_path
+    shutil.copytree(SAMPLE, root / "portfolios" / "sample",
+                    ignore=shutil.ignore_patterns("last_scan.json", "peaks.json",
+                                                  "peak_anchors.json", "*-daily-alert.md"))
+    pdir = root / "portfolios" / "sample"
+    run_scan.main(
+        ["--portfolio", "sample",
+         "--flex-xml", str(pdir / "sample-flex.xml"),
+         "--prices-json", str(pdir / "sample-prices.json"),
+         "--no-email"],
+        root=root,
+    )
+    state = json.loads((pdir / "state" / "last_scan.json").read_text())
+    fired = {(t["ticker"], t["kind"]) for t in state["triggers"]}
+    assert ("NYSE:XGRD", TAKE_PROFIT) in fired
+    assert not any(kind == TAKE_PROFIT and ticker != "NYSE:XGRD" for ticker, kind in fired)

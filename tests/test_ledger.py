@@ -144,3 +144,16 @@ def test_stale_after_rejects_invalid_date(tmp_path):
     with pytest.raises(LedgerError) as exc:
         parse_entry(write(tmp_path, text))
     assert "invalid date" in str(exc.value).lower() or "stale_after" in str(exc.value).lower()
+
+
+def test_target_must_be_an_upper_level(tmp_path):
+    """A '<=' target is a second stop under another name - reject it."""
+    text = VALID.replace("target: null", 'target: { op: "<=", value: 5 }')
+    with pytest.raises(LedgerError, match="target"):
+        parse_entry(write(tmp_path, text))
+
+
+def test_target_parses_as_an_upper_limit(tmp_path):
+    text = VALID.replace("target: null", 'target: { op: ">=", value: 5.25 }')
+    e = parse_entry(write(tmp_path, text))
+    assert e.target == Limit(">=", Decimal("5.25"))

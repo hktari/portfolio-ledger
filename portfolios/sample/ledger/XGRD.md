@@ -4,7 +4,7 @@ currency: USD
 theme: Energy & power
 conviction: 8
 stop: { op: "<=", value: 150 }
-target: null
+target: { op: ">=", value: 200 }
 stale_after: "2027-02-28"
 next_catalyst: "Q4 capex guidance"
 ---
@@ -17,3 +17,4 @@ _Made-up company. This ledger is sample data, not a real holding or a recommenda
 - 2025-11-20 · open · conviction 7
 - 2026-07-01 · conviction 8 · backlog doubled year on year
 - 2026-07-01 · stop raised to 150 USD
+- 2026-07-01 · target set 200 USD · the backlog is priced in above it

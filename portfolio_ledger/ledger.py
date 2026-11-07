@@ -88,6 +88,15 @@ def _limit(raw, path: Path, name: str) -> Limit | None:
         raise LedgerError(f"{path}: {name} value is not a number") from exc
 
 
+def _target(raw, path: Path) -> Limit | None:
+    # A take-profit level sits above the price. A "<=" target would be a
+    # second stop under another name, and the scan would call it a gain.
+    target = _limit(raw, path, "target")
+    if target is not None and target.op != ">=":
+        raise LedgerError(f"{path}: target operator must be '>=', got {target.op!r}")
+    return target
+
+
 def _stale_after(raw, path: Path) -> StaleAfter:
     text = "" if raw is None else str(raw).strip()
     if not text:
@@ -134,7 +143,7 @@ def parse_entry(path: Path) -> LedgerEntry:
         theme=str(meta["theme"]),
         conviction=conviction,
         stop=_limit(meta.get("stop"), path, "stop"),
-        target=_limit(meta.get("target"), path, "target"),
+        target=_target(meta.get("target"), path),
         stale_after=_stale_after(meta.get("stale_after"), path),
         next_catalyst=meta.get("next_catalyst"),
         wiki=meta.get("wiki"),

@@ -13,7 +13,7 @@ from portfolio_ledger.rules import (
 )
 from portfolio_ledger.scan import (
     CONCENTRATION, CRYPTO_WEIGHT, NO_BASIS, NO_PRICE, RISK_LIMIT, STALE_HOLDINGS,
-    STALENESS, SUB_SCALE, TRIPWIRE, UNLEDGERED, evaluate, update_peaks,
+    STALENESS, SUB_SCALE, TAKE_PROFIT, TRIPWIRE, UNLEDGERED, evaluate, update_peaks,
 )
 
 TODAY = dt.date(2026, 9, 29)
@@ -39,9 +39,9 @@ def position(ticker, qty, cost, mark, fx=Decimal("1")):
     )
 
 
-def entry(ticker, stop=None, stale=None):
+def entry(ticker, stop=None, stale=None, target=None):
     return LedgerEntry(
-        ticker=ticker, currency="USD", theme="t", conviction=5, stop=stop, target=None,
+        ticker=ticker, currency="USD", theme="t", conviction=5, stop=stop, target=target,
         stale_after=stale or StaleAfter(dt.date(2027, 1, 1), None), next_catalyst=None,
         wiki=None, thesis="", path=Path(f"ledger/{ticker}.md"),
     )
@@ -712,3 +712,46 @@ def test_a_declared_holding_gets_no_peak_entry():
     row = next(r for r in result.evidence if r["ticker"] == "CRYPTO:XCN")
     assert "from_peak_pct" not in row
     assert kinds(result, "CRYPTO:XCN") == set()
+
+
+def test_take_profit_fires_at_the_target_inclusive():
+    pos = [position("X:A", "100", "10", "15")]
+    ledger = {"X:A": entry("X:A", target=Limit(">=", Decimal("15")))}
+    result = evaluate(snapshot(pos), prices(A="15"), ledger, {}, RULES, TODAY)
+    assert TAKE_PROFIT in kinds(result, "X:A")
+
+
+def test_take_profit_does_not_fire_below_the_target():
+    pos = [position("X:A", "100", "10", "14.9")]
+    ledger = {"X:A": entry("X:A", target=Limit(">=", Decimal("15")))}
+    result = evaluate(snapshot(pos), prices(A="14.9"), ledger, {}, RULES, TODAY)
+    assert TAKE_PROFIT not in kinds(result, "X:A")
+
+
+def test_take_profit_message_names_the_three_decisions_and_the_tax_doc():
+    pos = [position("X:A", "100", "10", "16")]
+    ledger = {"X:A": entry("X:A", target=Limit(">=", Decimal("15")))}
+    result = evaluate(snapshot(pos), prices(A="16"), ledger, {}, RULES, TODAY)
+    [t] = [t for t in result.triggers if t.kind == TAKE_PROFIT]
+    for word in ("trim", "close", "raise the target", "docs/TAX.md"):
+        assert word in t.message
+    assert t.detail == {"price": "16", "target": "15"}
+
+
+def test_take_profit_refires_every_scan_until_the_target_moves():
+    """Level-triggered by design: the decision (trim, close, raise) is what
+    moves the target, so silence has to come from the ledger, not from state."""
+    pos = [position("X:A", "100", "10", "16")]
+    ledger = {"X:A": entry("X:A", target=Limit(">=", Decimal("15")))}
+    first = evaluate(snapshot(pos), prices(A="16"), ledger, {}, RULES, TODAY)
+    previous = _state(first.evidence,
+                      [{"ticker": t.ticker, "kind": t.kind} for t in first.triggers])
+    second = evaluate(snapshot(pos), prices(A="16"), ledger, {}, RULES, TODAY,
+                      previous_state=previous)
+    assert TAKE_PROFIT in kinds(second, "X:A")
+
+
+def test_no_target_means_no_take_profit():
+    pos = [position("X:A", "100", "10", "100")]
+    result = evaluate(snapshot(pos), prices(A="100"), {"X:A": entry("X:A")}, {}, RULES, TODAY)
+    assert TAKE_PROFIT not in kinds(result, "X:A")

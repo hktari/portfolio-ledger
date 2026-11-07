@@ -25,9 +25,9 @@ from dataclasses import dataclass
 from decimal import Decimal
 from email.message import EmailMessage
 
-ORDER = ["no_price", "no_basis", "risk_limit", "tripwire", "concentration",
-         "crypto_weight", "sub_scale", "staleness", "stale_holdings",
-         "unledgered"]
+ORDER = ["no_price", "no_basis", "risk_limit", "tripwire", "take_profit",
+         "concentration", "crypto_weight", "sub_scale", "staleness",
+         "stale_holdings", "unledgered"]
 
 
 def _env(key: str, default: str) -> str:
