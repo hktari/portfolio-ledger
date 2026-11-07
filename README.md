@@ -11,31 +11,41 @@ a decision.
 
 **It never places orders.** It alerts. Decisions and execution are yours.
 
-## The five tripwires
+## Every trigger
 
-| Tripwire | Fires when | Configured in |
+| Trigger | Fires when | Configured in |
 |---|---|---|
 | **Stop / trailing drop** | price breaches the stop in the ledger, or falls `trailing_pct` from the highest close *since you opened the position* | ledger `stop`, `rules.yml` `trailing_pct` |
+| **Take-profit** | price reaches the ledger's `target`; repeats each night until the ledger answers it (trim, close, or hold and raise the target) | ledger `target` |
 | **Risk limit** | P&L against your real cost basis passes `risk_limit_pct` | `rules.yml` |
+| **No basis** | IBKR reports a zero cost basis (spinoff and bonus shares), so P&L cannot be computed | none; fix the basis at the broker |
 | **Over cap** | a position grows past the cap band (`cap_mult` x NAV / `target_count`) | `rules.yml` `sizing` |
 | **Under floor** | a position sits below the floor band (`floor_mult` x NAV / `target_count`) | `rules.yml` `sizing` |
 | **Stale thesis** | the ledger's `stale_after` date has passed | ledger `stale_after` |
+| **Unledgered** | a position is held but has no ledger file | add `ledger/<TICKER>.md` |
+| **No price** | no source could price a position; it is never assumed fine | none; see [Prices](#prices) |
+| **Declared-holdings weight** (`crypto_weight`) | positions declared outside IBKR pass `max_weight_pct` of gross NAV | `rules.yml` `holdings.max_weight_pct` |
+| **Stale holdings** | the hand-kept `as_of` in `holdings.yml` is older than `stale_after_days` | `rules.yml` `holdings.stale_after_days` |
+| **Loan health factor** (`health_factor`) | a declared loan's health factor falls below the floor; repeats each run | `rules.yml` `holdings.min_health_factor`; see [Alerts](#alerts) |
+| **Coin move** (`move`) | a ledgered declared coin moves unusually against its own history, raw or in excess of a benchmark | `rules.yml` `holdings.moves`; see [Alerts](#alerts) |
+| **Split restatement** (`split`) | a stock split was found and the scan restated the peak, stop and target for you | ledger `split_adjusted_through`; see [Stock splits](#stock-splits) |
 
 Bands come from live NAV on every run, so they tighten as the portfolio grows.
-The stop, trailing, risk-limit and stale-thesis tripwires are edge-triggered:
+The stop, trailing, risk-limit and stale-thesis triggers are edge-triggered:
 a condition is reported when it starts, and again only when it gets
-`renotify_pct` worse - not every night until you act. Over cap and under floor
-repeat each night until the position is back inside its band. A
-position held but missing from the ledger fires `unledgered`; a position no
-source could price fires `no_price` and is never assumed fine.
+`renotify_pct` worse - not every night until you act. Over cap, under floor,
+take-profit and the loan health factor repeat each night until the condition
+clears.
 
 A level is a reason to review the thesis, not a sell signal.
 
 ## The ledger stores decisions, never facts
 
 `portfolios/<name>/ledger/<TICKER>.md` holds what you decided: the thesis,
-the stop, conviction, when the thesis goes stale, and an append-only log of
-decisions. Quantity, cost basis and market value come from IBKR on every run
+the stop and target, conviction, when the thesis goes stale, and an
+append-only log of decisions. `split_adjusted_through` records the ex-date of
+the last split already written into `stop` and `target` (see
+[Stock splits](#stock-splits)). Quantity, cost basis and market value come from IBKR on every run
 and are **rejected** if you write them into a ledger file. Because facts are
 never copied, the ledger cannot drift from the account.
 
@@ -49,6 +59,7 @@ stop: { op: "<=", value: 160 }
 target: null
 stale_after: "2027-03-31" # a date, an event, or "2027-03-31 or Q4 earnings"
 next_catalyst: "Q4 earnings"
+split_adjusted_through: null  # ex-date of the last split already written into stop/target
 ---
 ## Thesis
 Why you own it, in a sentence or two.

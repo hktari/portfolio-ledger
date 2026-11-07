@@ -220,7 +220,7 @@ class ResendConfig:
 # "Python-urllib/3.x" agent with 403 "error code: 1010" - a browser-signature
 # ban, not an API error, and one that reads like an auth failure if the
 # response body is not printed. Send a normal agent string.
-USER_AGENT = "portfolio-ledger/0.1"
+USER_AGENT = "portfolio-ledger/0.2"
 
 
 def http_post_json(url: str, payload: dict, headers: dict) -> dict:
