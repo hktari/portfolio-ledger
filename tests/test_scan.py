@@ -737,7 +737,7 @@ def test_take_profit_message_names_the_three_decisions_and_the_realised_gain():
         assert word in t.message
     assert t.message.endswith(
         "decide: trim, close, or hold and raise the target. A trim or close realises a gain")
-    assert "TAX.md" not in t.message
+    assert "docs/" not in t.message
     assert t.detail == {"price": "16", "target": "15"}
 
 

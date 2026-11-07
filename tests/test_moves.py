@@ -1,4 +1,5 @@
 import datetime as dt
+import re
 from decimal import Decimal
 
 import pytest
@@ -181,7 +182,7 @@ def test_an_unusual_move_on_a_ledgered_coin_fires():
     detail = fired[0].detail
     assert detail["kind"] == COIN_SPECIFIC and detail["direction"] == "up"
     assert detail["date"] == END.isoformat()
-    assert "/catalyst" not in fired[0].message  # no private command in the public alert
+    assert not re.search(r"(^|\s)/[a-z]", fired[0].message)  # the alert names no slash command
 
 
 def test_an_unledgered_coin_is_not_watched():
