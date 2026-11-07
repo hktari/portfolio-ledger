@@ -11,6 +11,8 @@ a decision.
 
 **It never places orders.** It alerts. Decisions and execution are yours.
 
+See [CHANGELOG.md](CHANGELOG.md) for release notes and upgrade steps.
+
 ## Every trigger
 
 | Trigger | Fires when | Configured in |
@@ -97,10 +99,14 @@ uv run portfolio-ledger --portfolio sample \
   --no-email
 ```
 
-It is built to fire every tripwire once, and writes the alert to
-`portfolios/sample/reviews/` and the evidence to `portfolios/sample/state/`.
-Run it twice to see edge-triggering: the second alert carries only the two
-band breaches.
+The first run fires `tripwire` (XDRN, XBOT, XCHP), `risk_limit` (XBOT),
+`staleness` (XLAB), `concentration` and `take_profit` (XGRD) and `sub_scale`
+(XTNY). It writes the alert to `portfolios/sample/reviews/` and the evidence
+to `portfolios/sample/state/`. The sample does not cover every trigger: the
+loan, move, split and declared-holdings triggers are not in it.
+Run it twice to see edge-triggering: the second alert carries only
+`concentration`, `take_profit` and `sub_scale`. Take-profit is level-triggered
+by design and repeats until the target moves; the rest are edge-triggered.
 
 `python -m portfolio_ledger` is the same command.
 

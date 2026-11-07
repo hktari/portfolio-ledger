@@ -33,7 +33,7 @@ def test_every_sample_ledger_parses():
     assert len(load_ledger(SAMPLE / "ledger")) == 12
 
 
-def test_the_sample_runs_offline_and_fires_all_five_tripwires(tmp_path, capsys):
+def test_the_sample_runs_offline_and_fires_its_triggers(tmp_path, capsys):
     # Copy, so the run writes its state into tmp_path and not the checkout.
     root = tmp_path
     shutil.copytree(SAMPLE, root / "portfolios" / "sample",
