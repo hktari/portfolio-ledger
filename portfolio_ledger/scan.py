@@ -289,7 +289,7 @@ def evaluate(snapshot, prices: PriceResult, ledger: dict, peaks: dict,
                 ticker, TAKE_PROFIT,
                 f"{ticker}: price {price} reached target {entry.target.value} - "
                 "decide: trim, close, or hold and raise the target. A trim or "
-                "close realises a gain, see docs/TAX.md",
+                "close realises a gain",
                 {"price": str(price), "target": str(entry.target.value)},
             ))
 

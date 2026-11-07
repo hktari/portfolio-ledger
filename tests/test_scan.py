@@ -728,13 +728,16 @@ def test_take_profit_does_not_fire_below_the_target():
     assert TAKE_PROFIT not in kinds(result, "X:A")
 
 
-def test_take_profit_message_names_the_three_decisions_and_the_tax_doc():
+def test_take_profit_message_names_the_three_decisions_and_the_realised_gain():
     pos = [position("X:A", "100", "10", "16")]
     ledger = {"X:A": entry("X:A", target=Limit(">=", Decimal("15")))}
     result = evaluate(snapshot(pos), prices(A="16"), ledger, {}, RULES, TODAY)
     [t] = [t for t in result.triggers if t.kind == TAKE_PROFIT]
-    for word in ("trim", "close", "raise the target", "docs/TAX.md"):
+    for word in ("trim", "close", "raise the target"):
         assert word in t.message
+    assert t.message.endswith(
+        "decide: trim, close, or hold and raise the target. A trim or close realises a gain")
+    assert "TAX.md" not in t.message
     assert t.detail == {"price": "16", "target": "15"}
 
 
