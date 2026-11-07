@@ -17,10 +17,11 @@ positions:
 # the lender's own figure for that asset. With a loan declared, rules.yml must
 # set holdings.min_health_factor (a number, or null to report without alerting).
 # A repaid loan is deleted, not left at zero.
-loans:
-  - id: example-loan
-    lender: Example Lending Protocol
-    currency: USD
-    debt: "6000"
-    collateral:
-      - {ticker: CRYPTO:XCN, liquidation_threshold_pct: "70"}
+# Uncommenting this needs holdings.min_health_factor in rules.yml (a number or null).
+# loans:
+#   - id: example-loan
+#     lender: Example Lending Protocol
+#     currency: USD
+#     debt: "6000"
+#     collateral:
+#       - {ticker: CRYPTO:XCN, liquidation_threshold_pct: "70"}
