@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 
 from portfolio_ledger.pricefeed import PriceResult
+from portfolio_ledger.moves import measure, same_run, strongest
 # Aliased deliberately: sizing.SUB_SCALE is a band classification, scan.SUB_SCALE
 # below is a trigger kind. Same string, two different vocabularies.
 from portfolio_ledger.sizing import OVER_CAP, SUB_SCALE as SUB_SCALE_BAND, classify, compute_bands
@@ -26,6 +27,7 @@ CRYPTO_WEIGHT = "crypto_weight"
 STALE_HOLDINGS = "stale_holdings"
 TAKE_PROFIT = "take_profit"
 HEALTH_FACTOR = "health_factor"
+MOVE = "move"
 
 # Mirrors portfolio_ledger.holdings.MANUAL. Duplicated deliberately: holdings.py
 # imports currency_mismatch from this module, so importing back would cycle.
@@ -142,17 +144,101 @@ def latch(record: dict, key: str, level: Decimal, last: Decimal | None,
     return fire
 
 
+def _pct(value: Decimal) -> str:
+    return str(value.quantize(Decimal("0.1")))
+
+
+def _horizon_row(horizon) -> dict:
+    return {
+        "days": horizon.days,
+        "move_pct": _pct(horizon.move_pct),
+        "benchmark_pct": _pct(horizon.benchmark_pct),
+        "excess_pct": _pct(horizon.excess_pct),
+        "z_raw": None if horizon.z_raw is None else _pct(horizon.z_raw),
+        "z_excess": None if horizon.z_excess is None else _pct(horizon.z_excess),
+    }
+
+
+def _previous_move(previous_state: dict | None, ticker: str) -> dict | None:
+    """The move a ticker last fired on, carried on its evidence row.
+
+    Evidence rather than triggers, for the reason fired_at gives: a suppressed
+    day leaves the triggers list empty, and the latch must outlive it.
+    """
+    for row in (previous_state or {}).get("evidence") or ():
+        if row.get("ticker") == ticker and row.get("move_last"):
+            return row["move_last"]
+    return None
+
+
+def _judge_move(holding, record: dict, closes, benchmark, move_rules,
+                previous_state, today: dt.date, renotify_pct: Decimal,
+                gaps: list[str]) -> Trigger | None:
+    """Measure one ledgered coin's move, latch it (moves.same_run), and return
+    the trigger if it speaks."""
+    last = _previous_move(previous_state, holding.ticker)
+    if last:
+        record["move_last"] = last
+    if not closes or not benchmark:
+        # Unverified is not quiet: a gap breaks silence like an unpriced coin.
+        record["moves"] = None
+        gaps.append(f"{holding.ticker} price history")
+        return None
+
+    horizons = measure(closes, benchmark, move_rules)
+    record["moves"] = [_horizon_row(h) for h in horizons]
+    move = strongest(horizons, move_rules)
+    if move is None:
+        return None
+
+    if same_run(move, last, today, move_rules, renotify_pct):
+        record["move_suppressed"] = True
+        return None
+
+    value = move.value_pct
+    h = move.horizon
+    detail = {
+        "date": today.isoformat(),
+        "ticker": holding.ticker,
+        "price": str(holding.price),
+        "horizon_days": h.days,
+        "kind": move.kind,
+        "direction": move.direction,
+        "value_pct": _pct(value),
+        "move_pct": _pct(h.move_pct),
+        "benchmark": move_rules.benchmark,
+        "benchmark_pct": _pct(h.benchmark_pct),
+        "excess_pct": _pct(h.excess_pct),
+        "z": _pct(move.z),
+    }
+    record["move_last"] = {"date": detail["date"], "direction": move.direction,
+                           "value_pct": detail["value_pct"]}
+    return Trigger(
+        holding.ticker, MOVE,
+        f"{holding.ticker}: {h.move_pct:+.1f}% over {h.days}d against "
+        f"{move_rules.benchmark} {h.benchmark_pct:+.1f}% - {move.kind}, "
+        f"{abs(move.z):.1f} sigma. Find the cause and record it in "
+        "the ledger",
+        detail,
+    )
+
+
 def evaluate(snapshot, prices: PriceResult, ledger: dict, peaks: dict,
              rules, today: dt.date, previous_state: dict | None = None,
-             declared=None) -> ScanResult:
+             declared=None, histories: dict | None = None) -> ScanResult:
     """Evaluate the book against the rules and return everything the scan reports.
 
     `declared` is an optional valued book of positions held outside IBKR
     (portfolio_ledger.holdings.ValuedBook). It is duck-typed on purpose: holdings.py
     imports currency_mismatch from here, so importing it back would cycle.
+
+    `histories` maps a ledgered declared ticker, and the move benchmark's quote
+    symbol, to its daily closes. Only consulted when rules.holdings.moves is set.
     """
     triggers: list[Trigger] = []
     evidence: list[dict] = []
+    gaps: list[str] = list(prices.gaps)
+    histories = histories or {}
 
     # Value the book at live prices where we have them, at the broker's mark otherwise,
     # so weights stay meaningful even with a partial price failure.
@@ -369,6 +455,7 @@ def evaluate(snapshot, prices: PriceResult, ledger: dict, peaks: dict,
         # manual/verified position counts.
         stale_holdings = (holdings_rules is not None
                           and (today - declared.as_of).days > holdings_rules.stale_after_days)
+        move_rules = holdings_rules.moves if holdings_rules is not None else None
 
         for holding in declared.holdings:
             pnl = holding.pnl_pct
@@ -405,6 +492,15 @@ def evaluate(snapshot, prices: PriceResult, ledger: dict, peaks: dict,
                 # the condition holds, fired or not, so the next run can still
                 # see it and suppression stays provable rather than a gap.
                 record["stale_holdings_reported"] = True
+            # A ledger is the opt-in. The benchmark and other unledgered coins have none, and their moves
+            # are the market rather than an event to research.
+            if move_rules is not None and holding.ticker in ledger:
+                fired = _judge_move(
+                    holding, record, histories.get(holding.ticker),
+                    histories.get(move_rules.benchmark), move_rules,
+                    previous_state, today, rules.triggers.renotify_pct, gaps)
+                if fired is not None:
+                    triggers.append(fired)
             evidence.append(record)
 
         if holdings_rules is not None:
@@ -475,5 +571,5 @@ def evaluate(snapshot, prices: PriceResult, ledger: dict, peaks: dict,
             ))
 
     return ScanResult(triggers=triggers, evidence=evidence,
-                      gaps=list(prices.gaps), nav=nav_total, nav_equity=nav_equity,
+                      gaps=gaps, nav=nav_total, nav_equity=nav_equity,
                       nav_debt=nav_debt, loans=loans)

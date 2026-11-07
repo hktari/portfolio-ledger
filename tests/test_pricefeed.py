@@ -247,3 +247,50 @@ def test_a_pence_high_is_converted_to_pounds():
     """A peak left in pence makes the trailing tripwire permanently inert."""
     high = YahooSource(fetch_json=lambda url: YAHOO_PENCE_HISTORY).get_high_since("XNRG.L", SINCE)
     assert high == Decimal("9.12")
+
+
+# --- daily closes for the move check ----------------------------------------
+
+def _chart(timestamps, closes, currency="USD"):
+    return {"chart": {"result": [{
+        "meta": {"currency": currency},
+        "timestamp": timestamps,
+        "indicators": {"quote": [{"close": closes}]},
+    }]}}
+
+
+def test_get_closes_keys_daily_closes_by_utc_date():
+    from portfolio_ledger.pricefeed import fetch_closes
+    day = 86400
+    t0 = 1780000000 - 1780000000 % day  # a UTC midnight
+    source = YahooSource(fetch_json=lambda url: _chart([t0, t0 + day, t0 + 2 * day],
+                                                       [1.5, None, 2.0]))
+    closes = fetch_closes("XCN-USD", 100, [source])
+    first = dt.datetime.fromtimestamp(t0, dt.timezone.utc).date()
+    assert closes == {first: Decimal("1.5"), first + dt.timedelta(days=2): Decimal("2.0")}
+
+
+def test_get_closes_failure_is_none_not_an_empty_history():
+    from portfolio_ledger.pricefeed import fetch_closes
+
+    def boom(url):
+        raise OSError("down")
+    assert fetch_closes("XCN-USD", 100, [YahooSource(fetch_json=boom)]) is None
+
+
+def test_static_source_closes():
+    from portfolio_ledger.pricefeed import StaticSource, fetch_closes
+    source = StaticSource({
+        "XCN-USD": {"price": "2", "closes": {"2026-06-01": "1.5", "2026-06-02": "2.0"}},
+        "XNOHIST": {"price": "3"},
+    })
+    expected = {dt.date(2026, 6, 1): Decimal("1.5"), dt.date(2026, 6, 2): Decimal("2.0")}
+    assert source.get_closes("XCN-USD", 100) == expected
+    assert fetch_closes("XCN-USD", 100, [source]) == expected
+    assert source.get_closes("XNOHIST", 100) is None
+    assert source.get_closes("XMISSING", 100) is None
+
+
+def test_static_source_closes_ignores_a_malformed_history():
+    from portfolio_ledger.pricefeed import StaticSource
+    assert StaticSource({"X": {"closes": "nope"}}).get_closes("X", 10) is None

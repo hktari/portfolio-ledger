@@ -163,6 +163,16 @@ otherwise the run exits 2. The lender is just a label, and the liquidation
 threshold per collateral asset is yours to declare. A repaid loan is deleted
 from the file, never left at zero.
 
+Give a declared coin a ledger (`ledger/CRYPTO-<SYMBOL>.md`) and it is opted
+into the `move` trigger: each horizon's price move is judged against the
+coin's own history, raw and in excess of a benchmark symbol. It fires only
+past both a z-score and a minimum size, thresholds under `holdings.moves` in
+`rules.yml` (set them, or `null`, once any declared coin is ledgered, or the
+run exits 2). Fired moves are appended to `state/moves.jsonl`. Replay the
+history with `python -m portfolio_ledger.moves --portfolio <name> --ticker
+<TICKER>` (`--root`, and `--prices-json` for a table with a `closes` history
+per symbol).
+
 ## GitHub Actions
 
 - `validate.yml` runs the tests, the sample end to end, and parses every

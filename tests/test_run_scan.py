@@ -683,3 +683,114 @@ def test_loans_without_a_min_health_factor_choice_is_exit_2(monkeypatch, tmp_pat
     )
     assert exit_code == 2
     assert "min_health_factor" in capsys.readouterr().err
+
+
+HOLDINGS_COIN = """\
+as_of: {as_of}
+positions:
+  - ticker: CRYPTO:XBM
+    quantity: "0.5"
+    quote_symbol: XBM-USD
+    currency: USD
+    theme: Crypto
+  - ticker: CRYPTO:XQT
+    quantity: "3000"
+    quote_symbol: XQT-USD
+    currency: USD
+    theme: Crypto
+"""
+
+LEDGER_COIN = """---
+ticker: CRYPTO:XQT
+currency: USD
+theme: Crypto - identity
+conviction: 5
+stale_after: "2027-01-01"
+---
+## Thesis
+Fixture.
+"""
+
+MOVES_RULES = """
+holdings:
+  stale_after_days: 30
+  max_weight_pct: null
+  moves:
+    benchmark: XBM-USD
+    lookback_days: 90
+    horizons_days: [1, 3, 7]
+    z_threshold: 3
+    min_move_pct: 15
+"""
+
+
+def _calm_then(final_move, wobble):
+    """120 daily closes ending today: a zig-zag, then `final_move` on the last day."""
+    today = dt.date.today()
+    closes, price = {}, Decimal(100)
+    for i in range(120, 0, -1):
+        price *= Decimal(1 + (wobble if i % 2 else -wobble))
+        closes[today - dt.timedelta(days=i)] = price
+    closes[today] = price * Decimal(1 + final_move)
+    return closes
+
+
+def _coin_root(tmp_path, rules=MOVES_RULES):
+    root = make_root(tmp_path, ledger_files=(("XMEM.md", LEDGER_XMEM),
+                                             ("CRYPTO-XQT.md", LEDGER_COIN)))
+    pdir = portfolio_dir(root)
+    (pdir / "holdings.yml").write_text(
+        HOLDINGS_COIN.format(as_of=dt.date.today().isoformat()))
+    rules_path = pdir / "config" / "rules.yml"
+    rules_path.write_text(rules_path.read_text() + rules)
+    return root, pdir
+
+
+def _coin_prices(symbols, sources):
+    return PriceResult(quotes={
+        "XMEM": Quote("XMEM", Decimal("250.00"), "USD", "fake"),
+        "XDRN.AX": Quote("XDRN.AX", Decimal("2.00"), "AUD", "fake"),
+        "XBM-USD": Quote("XBM-USD", Decimal("80000"), "USD", "fake"),
+        "XQT-USD": Quote("XQT-USD", Decimal("0.40"), "USD", "fake"),
+    }, gaps=[])
+
+
+def test_a_ledgered_coins_move_alerts_and_is_logged(monkeypatch, tmp_path):
+    root, pdir = _coin_root(tmp_path)
+    requested = []
+
+    def fake_closes(symbol, days, sources):
+        requested.append(symbol)
+        return _calm_then(0.30, 0.02) if symbol == "XQT-USD" else _calm_then(0, 0.01)
+
+    monkeypatch.setattr(run_scan, "fetch_prices", _coin_prices)
+    monkeypatch.setattr(run_scan, "fetch_high_since", lambda symbol, since, sources: None)
+    monkeypatch.setattr(run_scan, "fetch_closes", fake_closes)
+
+    exit_code = run_scan.main(
+        ["--portfolio", "test",
+         "--flex-xml", str(FIXTURES / "flex_sample_balanced.xml"), "--no-email"],
+        root=root,
+    )
+    assert exit_code == 1
+    # The coin and the benchmark, never the unledgered XBM position as a coin.
+    assert sorted(requested) == ["XBM-USD", "XQT-USD"]
+    data = json.loads((pdir / "state" / "last_scan.json").read_text())
+    assert any(t["kind"] == "move" and t["ticker"] == "CRYPTO:XQT" for t in data["triggers"])
+    logged = [json.loads(line) for line in
+              (pdir / "state" / "moves.jsonl").read_text().splitlines()]
+    assert len(logged) == 1 and logged[0]["ticker"] == "CRYPTO:XQT"
+    assert logged[0]["direction"] == "up"
+
+
+def test_a_ledgered_coin_without_a_moves_choice_is_exit_2(monkeypatch, tmp_path, capsys):
+    root, _ = _coin_root(tmp_path, rules=MOVES_RULES.split("  moves:")[0])
+    monkeypatch.setattr(run_scan, "fetch_prices", _coin_prices)
+    monkeypatch.setattr(run_scan, "fetch_high_since", lambda symbol, since, sources: None)
+    exit_code = run_scan.main(
+        ["--portfolio", "test",
+         "--flex-xml", str(FIXTURES / "flex_sample_balanced.xml"), "--no-email"],
+        root=root,
+    )
+    assert exit_code == 2
+    assert "holdings.moves" in capsys.readouterr().err

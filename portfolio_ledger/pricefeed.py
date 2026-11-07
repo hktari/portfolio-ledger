@@ -167,6 +167,38 @@ class YahooSource:
             return None
 
 
+    def get_closes(self, symbol: str, days: int) -> dict[dt.date, Decimal] | None:
+        """Daily closes for the last `days` days, keyed by UTC date. None on failure.
+
+        For the move check on declared coins, which trade every calendar day
+        and which Yahoo stamps at 00:00 UTC. The latest bar is today's,
+        still forming, so its "close" is the live price - which is the move
+        the scan should judge.
+        """
+        url = (
+            "https://query1.finance.yahoo.com/v8/finance/chart/"
+            f"{symbol}?interval=1d&range={days}d"
+        )
+        try:
+            payload = self._fetch(url)
+            results = (payload.get("chart") or {}).get("result")
+            if not results:
+                return None
+            stamps = results[0].get("timestamp") or []
+            quotes = (results[0].get("indicators") or {}).get("quote") or []
+            if not quotes:
+                return None
+            closes = {}
+            for stamp, close in zip(stamps, quotes[0].get("close") or []):
+                value = _decimal(close)
+                if value is not None:
+                    day = dt.datetime.fromtimestamp(stamp, dt.timezone.utc).date()
+                    closes[day] = value
+            return closes or None
+        except Exception:
+            return None
+
+
 class FinnhubSource:
     name = "finnhub"
 
@@ -196,6 +228,10 @@ class StaticSource:
     (the Yahoo form, e.g. ``XDRN.AX``)::
 
         {"XMEM": {"price": "250.00", "currency": "USD", "high_since": "300.00"}}
+
+    ``closes`` is optional too, a ``{"YYYY-MM-DD": "price"}`` daily history
+    that backs the move check on a ledgered declared coin; ``days`` is
+    ignored, the table holds what it holds.
 
     ``high_since`` is optional; without it the peak is seeded the way a
     source with no history endpoint seeds it. A symbol absent from the table
@@ -227,6 +263,21 @@ class StaticSource:
             return None
         return _decimal(row.get("high_since"))
 
+    def get_closes(self, symbol: str, days: int) -> dict[dt.date, Decimal] | None:
+        """The symbol's ``closes`` table as {date: Decimal}, or None when it has none."""
+        row = self._table.get(symbol)
+        if not isinstance(row, dict) or not isinstance(row.get("closes"), dict):
+            return None
+        closes = {}
+        try:
+            for day, close in row["closes"].items():
+                value = _decimal(close)
+                if value is not None:
+                    closes[dt.date.fromisoformat(day)] = value
+        except (TypeError, ValueError):
+            return None
+        return closes or None
+
 
 def fetch_high_since(symbol: str, since: dt.date, sources: list) -> Decimal | None:
     """First source that can supply a high since `since` wins; None if none can.
@@ -241,6 +292,19 @@ def fetch_high_since(symbol: str, since: dt.date, sources: list) -> Decimal | No
         high = getter(symbol, since)
         if high is not None:
             return high
+    return None
+
+
+def fetch_closes(symbol: str, days: int, sources: list) -> dict[dt.date, Decimal] | None:
+    """First source with a daily history wins; None if none has one. Sources
+    without the method are stepped over, as in fetch_high_since."""
+    for source in sources:
+        getter = getattr(source, "get_closes", None)
+        if getter is None:
+            continue
+        closes = getter(symbol, days)
+        if closes:
+            return closes
     return None
 
 

@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from email.message import EmailMessage
 
-ORDER = ["health_factor", "no_price", "no_basis", "risk_limit", "tripwire", "take_profit",
+ORDER = ["health_factor", "no_price", "no_basis", "risk_limit", "tripwire", "take_profit", "move",
          "concentration", "crypto_weight", "sub_scale", "staleness",
          "stale_holdings", "unledgered"]
 

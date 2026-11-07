@@ -18,12 +18,14 @@ from portfolio_ledger.holdings import HoldingsError, load_holdings, value_book
 from portfolio_ledger.ledger import load_ledger
 from portfolio_ledger.notify import deliver, render_alert
 from portfolio_ledger.pricefeed import (
-    FinnhubSource, StaticSource, YahooSource, fetch_high_since, fetch_prices,
+    FinnhubSource, StaticSource, YahooSource, fetch_closes, fetch_high_since, fetch_prices,
     yahoo_symbol,
 )
 from portfolio_ledger.portfolio import load as load_portfolio
 from portfolio_ledger.rules import load_rules
-from portfolio_ledger.scan import MANUAL_PROVENANCE, currency_mismatch, evaluate, update_peaks
+from portfolio_ledger.scan import (
+    MANUAL_PROVENANCE, MOVE, currency_mismatch, evaluate, update_peaks,
+)
 
 
 def load_peaks(path: Path) -> dict[str, str]:
@@ -211,6 +213,18 @@ def main(argv=None, root: Path | None = None) -> int:
                 "set the floor, or null to report the loan without alerting"
             )
 
+        # And for the move check: ledgering a declared coin opts it in, so a
+        # book that does must say what counts as an unusual move, or null.
+        ledgered_declared = ([h for h in declared_book.holdings if h.ticker in ledger]
+                             if declared_book is not None else [])
+        if ledgered_declared and not rules.holdings.moves_declared:
+            raise HoldingsError(
+                f"{pdir / 'ledger'} has entries for declared holdings "
+                f"({', '.join(h.ticker for h in ledgered_declared)}) but "
+                f"{pdir / 'config' / 'rules.yml'} sets no holdings.moves - set the "
+                "thresholds, or null to keep the ledger without move alerts"
+            )
+
         if args.prices_json:
             # Offline: the file is the only source, so nothing reaches the
             # network and a symbol missing from it is a gap like any other.
@@ -278,11 +292,24 @@ def main(argv=None, root: Path | None = None) -> int:
             lambda p, since: fetch_high_since(symbol_for[p.symbol], since, sources),
         )
 
+        # Daily closes for each ledgered coin and the benchmark it is judged
+        # against. A failed fetch is left out, and evaluate reports it as a gap.
+        histories = {}
+        move_rules = rules.holdings.moves if rules.holdings is not None else None
+        if move_rules is not None and ledgered_declared:
+            days = move_rules.lookback_days + max(move_rules.horizons_days) + 1
+            for symbol, key in ([(h.quote_symbol, h.ticker) for h in ledgered_declared]
+                                + [(move_rules.benchmark, move_rules.benchmark)]):
+                closes = fetch_closes(symbol, days, sources)
+                if closes:
+                    histories[key] = closes
+
         state_path = pdir / "state" / "last_scan.json"
         # Read before writing: edge-triggered staleness needs yesterday's state.
         previous_state = load_state(state_path)
         result = evaluate(snapshot, prices, ledger, peaks, rules, today,
-                          previous_state=previous_state, declared=declared)
+                          previous_state=previous_state, declared=declared,
+                          histories=histories)
 
         # Use the scan's own NAV: recomputing from evidence would silently drop
         # unpriced positions and report a different figure than the bands used.
@@ -298,6 +325,13 @@ def main(argv=None, root: Path | None = None) -> int:
              if p.symbol in verified},
         ), peaks_path)
         save_peaks(anchors, anchors_path)
+        # Append-only: last_scan.json is overwritten every run, so a move
+        # nobody looked at that week would otherwise be gone by the next one.
+        fired_moves = [t.detail for t in result.triggers if t.kind == MOVE]
+        if fired_moves:
+            with (pdir / "state" / "moves.jsonl").open("a") as log:
+                for detail in fired_moves:
+                    log.write(json.dumps(detail, sort_keys=True) + "\n")
 
         if not result.fired:
             # Declared holdings are asserted, not verified - the

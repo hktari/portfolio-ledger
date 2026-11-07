@@ -10,6 +10,8 @@ from pathlib import Path
 
 import yaml
 
+from portfolio_ledger.moves import MoveRules
+
 
 def _env_or(key: str, fallback):
     """An env var when set and non-blank, else the config value."""
@@ -91,6 +93,12 @@ class HoldingsRules:
     # book with loans whose rules made no choice, null included.
     min_health_factor: Decimal | None = None
     min_health_factor_declared: bool = False
+    # When a ledgered declared holding's price move is out of the ordinary.
+    # None disables the check; the flag records whether the key was written,
+    # for the same reason as min_health_factor's: run_scan refuses a book that
+    # ledgers a declared holding but made no choice here.
+    moves: MoveRules | None = None
+    moves_declared: bool = False
 
 
 @dataclass(frozen=True)
@@ -103,6 +111,20 @@ class Rules:
     # None when the portfolio declares no holdings outside IBKR, which is the
     # normal case and must stay indistinguishable from how it behaved before.
     holdings: HoldingsRules | None = None
+
+
+def _moves(raw) -> MoveRules | None:
+    if raw is None:
+        return None
+    # Subscripted throughout: a moves block missing a key is a mistake, and a
+    # default here would be a threshold decided in a module.
+    return MoveRules(
+        benchmark=str(raw["benchmark"]),
+        lookback_days=int(raw["lookback_days"]),
+        horizons_days=tuple(int(days) for days in raw["horizons_days"]),
+        z_threshold=_dec(raw["z_threshold"]),
+        min_move_pct=_dec(raw["min_move_pct"]),
+    )
 
 
 def load_rules(path: Path) -> Rules:
@@ -123,6 +145,8 @@ def load_rules(path: Path) -> Rules:
         min_health_factor=(None if raw_holdings.get("min_health_factor") is None
                            else _dec(raw_holdings["min_health_factor"])),
         min_health_factor_declared="min_health_factor" in raw_holdings,
+        moves=_moves(raw_holdings.get("moves")),
+        moves_declared="moves" in raw_holdings,
     )
     return Rules(
         sizing=SizingRules(
