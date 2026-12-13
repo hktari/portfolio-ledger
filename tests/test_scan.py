@@ -256,6 +256,10 @@ def test_zero_cost_basis_is_reported_even_without_a_ledger_entry():
 
 # --- staleness is edge-triggered: alert fatigue is the enemy ---
 
+def _state(evidence_rows, triggers=()):
+    return {"evidence": list(evidence_rows), "triggers": list(triggers)}
+
+
 def stale_scan(previous_state):
     pos = [position("X:A", "100", "10", "10")]
     ledger = {"X:A": entry("X:A", stale=StaleAfter(dt.date(2026, 9, 1), None))}
@@ -270,26 +274,35 @@ def test_staleness_fires_on_the_day_it_elapses():
 def test_staleness_does_not_refire_on_a_second_consecutive_scan():
     """Level-triggered, this emailed, opened an issue and committed an alert
     every weekday forever until the ledger was hand-edited."""
-    yesterday = {"triggers": [{"ticker": "X:A", "kind": STALENESS, "message": "m"}]}
-    assert STALENESS not in kinds(stale_scan(yesterday), "X:A")
+    first = stale_scan(None)
+    assert STALENESS not in kinds(stale_scan(_state(first.evidence)), "X:A")
 
 
-def test_staleness_fires_again_when_the_previous_state_did_not_carry_it():
-    yesterday = {"triggers": [{"ticker": "X:A", "kind": RISK_LIMIT, "message": "m"}]}
+def test_staleness_stays_quiet_on_every_later_scan_not_every_other_one():
+    """Read from the triggers list, a quiet day erased the memory and the
+    next scan reported it again: it fired every second scan for weeks."""
+    state = _state(stale_scan(None).evidence)
+    for _ in range(4):
+        result = stale_scan(state)
+        assert STALENESS not in kinds(result, "X:A")
+        state = _state(result.evidence)
+
+
+def test_staleness_fires_again_for_a_new_stale_after_date():
+    yesterday = _state([{"ticker": "X:A", "stale_after": "2026-08-01"}])
     assert STALENESS in kinds(stale_scan(yesterday), "X:A")
 
 
 def test_a_suppressed_staleness_stays_visible_in_the_evidence():
     """The condition must stay provable in last_scan.json either way."""
-    yesterday = {"triggers": [{"ticker": "X:A", "kind": STALENESS, "message": "m"}]}
-    result = stale_scan(yesterday)
+    result = stale_scan(_state(stale_scan(None).evidence))
     record = next(e for e in result.evidence if e["ticker"] == "X:A")
     assert record["stale_after"] == "2026-09-01"
     assert record["staleness_reported_previously"] is True
 
 
 def test_another_tickers_staleness_does_not_suppress_this_one():
-    yesterday = {"triggers": [{"ticker": "X:OTHER", "kind": STALENESS, "message": "m"}]}
+    yesterday = _state([{"ticker": "X:OTHER", "stale_after": "2026-09-01"}])
     assert STALENESS in kinds(stale_scan(yesterday), "X:A")
 
 
@@ -299,10 +312,6 @@ def test_another_tickers_staleness_does_not_suppress_this_one():
 # limit and the tripwires are continuous: a position can go from -26% to -60%,
 # and suppressing that would hide real news. These re-fire on material
 # deterioration and stay quiet otherwise.
-
-
-def _state(evidence_rows, triggers=()):
-    return {"evidence": list(evidence_rows), "triggers": list(triggers)}
 
 
 def test_risk_limit_does_not_refire_at_the_same_level():
@@ -393,18 +402,145 @@ def test_a_cleared_condition_fires_again_when_it_returns():
     assert RISK_LIMIT in kinds(again, "NASDAQ:AAA")
 
 
-def test_sub_scale_is_deliberately_left_level_triggered():
-    """It clears by acting on it, so repeating it is a standing to-do, not noise."""
+REARM = replace(RULES, triggers=replace(RULES.triggers, rearm_pct=Decimal("5")))
+
+
+def sub_scale_scan(previous_state=None, aaa_qty="1", led=None, rules=RULES, today=TODAY):
     # A lone position IS the NAV, so it can never be sub-scale - it needs a
-    # large sibling to sit below the floor of.
+    # large sibling to sit below the floor of. Floor here: 10100/10*0.5 = 505.
     snap = snapshot([position("NASDAQ:BIG", "100", "100", "100"),
-                     position("NASDAQ:AAA", "1", "100", "100")])
-    led = {t: entry(t) for t in ("NASDAQ:BIG", "NASDAQ:AAA")}
-    previous = _state([{"ticker": "NASDAQ:AAA"}],
-                      [{"ticker": "NASDAQ:AAA", "kind": SUB_SCALE}])
-    result = evaluate(snap, prices(BIG="100", AAA="100"), led, {}, RULES, TODAY,
-                      previous_state=previous)
-    assert SUB_SCALE in kinds(result, "NASDAQ:AAA")
+                     position("NASDAQ:AAA", aaa_qty, "100", "100")])
+    led = led or {t: entry(t) for t in ("NASDAQ:BIG", "NASDAQ:AAA")}
+    return evaluate(snap, prices(BIG="100", AAA="100"), led, {}, rules, today,
+                    previous_state=previous_state)
+
+
+def test_sub_scale_fires_once_not_every_run():
+    """Repeated every night, a position held sub-scale on purpose keeps the
+    email coming daily and nothing in it is news."""
+    first = sub_scale_scan()
+    assert SUB_SCALE in kinds(first, "NASDAQ:AAA")
+    second = sub_scale_scan(_state(first.evidence))
+    assert SUB_SCALE not in kinds(second, "NASDAQ:AAA")
+    row = next(r for r in second.evidence if r["ticker"] == "NASDAQ:AAA")
+    assert row["sub_scale_suppressed"] is True
+
+
+def test_sub_scale_refires_when_it_falls_further_below_the_floor():
+    # 100 EUR is 80% under the 505 floor; it last spoke at 50% under.
+    previous = _state([{"ticker": "NASDAQ:AAA", "sub_scale_fired_at": "-50.0"}])
+    assert SUB_SCALE in kinds(sub_scale_scan(previous), "NASDAQ:AAA")
+
+
+def test_concentration_fires_once_not_every_run():
+    snap = snapshot([position("X:A", "100", "10", "10")]
+                    + [position(f"X:S{i}", "10", "10", "10") for i in range(9)])
+    pr = prices(A="10", **{f"S{i}": "10" for i in range(9)})
+    led = {p.ticker: entry(p.ticker) for p in snap.positions}
+    first = evaluate(snap, pr, led, {}, RULES, TODAY)
+    assert CONCENTRATION in kinds(first, "X:A")
+    second = evaluate(snap, pr, led, {}, RULES, TODAY, previous_state=_state(first.evidence))
+    assert CONCENTRATION not in kinds(second, "X:A")
+
+
+# --- the rearm margin -------------------------------------------------------
+
+
+def test_with_a_rearm_margin_a_shallow_recovery_keeps_the_latch():
+    """A position bobbing around -25% - -27, -24, -27, -24 - is never 10
+    points worse, yet without a margin each dip back under reads as new."""
+    led = {"NASDAQ:AAA": entry("NASDAQ:AAA")}
+    previous = _state([{"ticker": "NASDAQ:AAA", "risk_limit_fired_at": "-27.0"}])
+    bobbed = evaluate(snapshot([position("NASDAQ:AAA", "10", "100", "77")]),
+                      prices(AAA="77"), led, {}, REARM, TODAY, previous_state=previous)
+    row = next(r for r in bobbed.evidence if r["ticker"] == "NASDAQ:AAA")
+    assert row["risk_limit_fired_at"] == "-27.0"
+    assert row["risk_limit_rearming"] is True
+    back = evaluate(snapshot([position("NASDAQ:AAA", "10", "100", "74")]),
+                    prices(AAA="74"), led, {}, REARM, TODAY,
+                    previous_state=_state(bobbed.evidence))
+    assert RISK_LIMIT not in kinds(back, "NASDAQ:AAA")
+
+
+def test_with_a_rearm_margin_a_real_recovery_clears_the_latch():
+    led = {"NASDAQ:AAA": entry("NASDAQ:AAA")}
+    previous = _state([{"ticker": "NASDAQ:AAA", "risk_limit_fired_at": "-27.0"}])
+    # -19% is more than 5 points clear of -25%.
+    clear = evaluate(snapshot([position("NASDAQ:AAA", "10", "100", "81")]),
+                     prices(AAA="81"), led, {}, REARM, TODAY, previous_state=previous)
+    row = next(r for r in clear.evidence if r["ticker"] == "NASDAQ:AAA")
+    assert "risk_limit_fired_at" not in row
+    again = evaluate(snapshot([position("NASDAQ:AAA", "10", "100", "74")]),
+                     prices(AAA="74"), led, {}, REARM, TODAY,
+                     previous_state=_state(clear.evidence))
+    assert RISK_LIMIT in kinds(again, "NASDAQ:AAA")
+
+
+def test_rearm_margin_applies_to_the_stop():
+    """A price a hair under the stop, a hair over, a hair under again."""
+    stop = Limit(op="<=", value=Decimal("100"))
+    led = {"NASDAQ:AAA": entry("NASDAQ:AAA", stop=stop)}
+    previous = _state([{"ticker": "NASDAQ:AAA", "stop_fired_at": "-0.5"}])
+    above = evaluate(snapshot([position("NASDAQ:AAA", "10", "100", "102")]),
+                     prices(AAA="102"), led, {}, REARM, TODAY, previous_state=previous)
+    under = evaluate(snapshot([position("NASDAQ:AAA", "10", "100", "99.9")]),
+                     prices(AAA="99.9"), led, {}, REARM, TODAY,
+                     previous_state=_state(above.evidence))
+    assert TRIPWIRE not in kinds(under, "NASDAQ:AAA")
+
+
+def test_an_unpriced_day_does_not_forget_a_latch():
+    led = {"NASDAQ:AAA": entry("NASDAQ:AAA")}
+    previous = _state([{"ticker": "NASDAQ:AAA", "risk_limit_fired_at": "-40.0"}])
+    snap = snapshot([position("NASDAQ:AAA", "10", "100", "60")])
+    gap = evaluate(snap, PriceResult(quotes={}, gaps=["AAA"]), led, {}, RULES, TODAY,
+                   previous_state=previous)
+    again = evaluate(snap, prices(AAA="60"), led, {}, RULES, TODAY,
+                     previous_state=_state(gap.evidence))
+    assert RISK_LIMIT not in kinds(again, "NASDAQ:AAA")
+
+
+# --- accepted in the ledger -------------------------------------------------
+
+
+def accepting(ticker, **kinds_until):
+    return replace(entry(ticker), accepted=kinds_until)
+
+
+def test_an_accepted_condition_is_silent_but_stays_in_the_evidence():
+    led = {"NASDAQ:BIG": entry("NASDAQ:BIG"),
+           "NASDAQ:AAA": accepting("NASDAQ:AAA", sub_scale=dt.date(2026, 10, 31))}
+    result = sub_scale_scan(led=led)
+    assert SUB_SCALE not in kinds(result, "NASDAQ:AAA")
+    row = next(r for r in result.evidence if r["ticker"] == "NASDAQ:AAA")
+    assert row["sub_scale_accepted_until"] == "2026-10-31"
+    assert row["band"] == "sub_scale"
+
+
+def test_an_acceptance_lapses_the_day_after_its_date():
+    led = {"NASDAQ:BIG": entry("NASDAQ:BIG"),
+           "NASDAQ:AAA": accepting("NASDAQ:AAA", sub_scale=TODAY)}
+    quiet = sub_scale_scan(led=led)
+    assert SUB_SCALE not in kinds(quiet, "NASDAQ:AAA")
+    lapsed = sub_scale_scan(_state(quiet.evidence), led=led,
+                            today=TODAY + dt.timedelta(days=1))
+    assert SUB_SCALE in kinds(lapsed, "NASDAQ:AAA")
+
+
+def test_accepting_one_kind_does_not_silence_another():
+    led = {"NASDAQ:AAA": accepting("NASDAQ:AAA", sub_scale=dt.date(2027, 1, 1))}
+    result = evaluate(snapshot([position("NASDAQ:AAA", "10", "100", "60")]),
+                      prices(AAA="60"), led, {}, RULES, TODAY)
+    assert RISK_LIMIT in kinds(result, "NASDAQ:AAA")
+
+
+def test_accepting_tripwire_covers_stop_and_trailing():
+    stop = Limit(op="<=", value=Decimal("80"))
+    led = {"NASDAQ:AAA": replace(entry("NASDAQ:AAA", stop=stop),
+                                 accepted={"tripwire": dt.date(2027, 1, 1)})}
+    result = evaluate(snapshot([position("NASDAQ:AAA", "10", "100", "50")]),
+                      prices(AAA="50"), led, {"NASDAQ:AAA": "100"}, RULES, TODAY)
+    assert TRIPWIRE not in kinds(result, "NASDAQ:AAA")
 
 
 # 10 positions x 1000 EUR: nav_equity 10000, natural 1000, floor 500, cap 2000.
@@ -741,17 +877,16 @@ def test_take_profit_message_names_the_three_decisions_and_the_realised_gain():
     assert t.detail == {"price": "16", "target": "15"}
 
 
-def test_take_profit_refires_every_scan_until_the_target_moves():
-    """Level-triggered by design: the decision (trim, close, raise) is what
-    moves the target, so silence has to come from the ledger, not from state."""
-    pos = [position("X:A", "100", "10", "16")]
+def test_take_profit_speaks_once_then_again_further_above_the_target():
     ledger = {"X:A": entry("X:A", target=Limit(">=", Decimal("15")))}
-    first = evaluate(snapshot(pos), prices(A="16"), ledger, {}, RULES, TODAY)
-    previous = _state(first.evidence,
-                      [{"ticker": t.ticker, "kind": t.kind} for t in first.triggers])
-    second = evaluate(snapshot(pos), prices(A="16"), ledger, {}, RULES, TODAY,
-                      previous_state=previous)
-    assert TAKE_PROFIT in kinds(second, "X:A")
+    first = evaluate(snapshot([position("X:A", "100", "10", "16")]), prices(A="16"),
+                     ledger, {}, RULES, TODAY)
+    second = evaluate(snapshot([position("X:A", "100", "10", "16")]), prices(A="16"),
+                      ledger, {}, RULES, TODAY, previous_state=_state(first.evidence))
+    assert TAKE_PROFIT not in kinds(second, "X:A")
+    higher = evaluate(snapshot([position("X:A", "100", "10", "19")]), prices(A="19"),
+                      ledger, {}, RULES, TODAY, previous_state=_state(second.evidence))
+    assert TAKE_PROFIT in kinds(higher, "X:A")
 
 
 def test_no_target_means_no_take_profit():

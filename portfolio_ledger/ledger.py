@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -19,6 +19,10 @@ FACT_FIELDS = {"quantity", "cost_basis", "cost_price", "market_value", "nav", "f
 REQUIRED = ("ticker", "currency", "theme", "conviction", "stale_after")
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _OR = re.compile(r"^\s*or\s+|\s+or\s*$")
+# Trigger kinds a ledger may accept until a date. Staleness is not one:
+# moving `stale_after` is already how a thesis review is acknowledged.
+# Strings rather than imports from scan.py, which imports this module.
+ACCEPTABLE = ("sub_scale", "concentration", "risk_limit", "tripwire", "take_profit")
 
 
 class LedgerError(Exception):
@@ -59,6 +63,14 @@ class LedgerEntry:
     path: Path
     # Splits up to this date are already in `stop` and `target`. See splits.py.
     split_adjusted_through: dt.date | None = None
+    # Trigger kind -> last day it is accepted. A decision to hold through a
+    # condition, recorded where decisions live, so the scan stops repeating
+    # what was already answered. It speaks again the day after.
+    accepted: dict[str, dt.date] = field(default_factory=dict)
+
+    def accepted_until(self, kind: str, today: dt.date) -> dt.date | None:
+        until = self.accepted.get(kind)
+        return until if until is not None and today <= until else None
 
 
 def _split_frontmatter(text: str, path: Path) -> tuple[dict, str]:
@@ -125,6 +137,28 @@ def _split_adjusted_through(raw, path: Path) -> dt.date | None:
         raise LedgerError(f"{path}: split_adjusted_through is not a date: {raw!r}") from exc
 
 
+def _accepted(raw, path: Path) -> dict[str, dt.date]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise LedgerError(f"{path}: accepted must map a trigger kind to a date")
+    accepted = {}
+    for kind, until in raw.items():
+        if kind == "staleness":
+            raise LedgerError(f"{path}: staleness is acknowledged by moving stale_after, "
+                              "not by accepted")
+        if kind not in ACCEPTABLE:
+            raise LedgerError(f"{path}: accepted kind {kind!r} must be one of "
+                              f"{list(ACCEPTABLE)}")
+        # A date, never open-ended: an acceptance that cannot lapse is a
+        # trigger switched off, and switching one off belongs in rules.yml.
+        try:
+            accepted[kind] = dt.date.fromisoformat(str(until))
+        except ValueError as exc:
+            raise LedgerError(f"{path}: accepted {kind} is not a date: {until!r}") from exc
+    return accepted
+
+
 def parse_entry(path: Path) -> LedgerEntry:
     meta, body = _split_frontmatter(path.read_text(), path)
 
@@ -162,6 +196,7 @@ def parse_entry(path: Path) -> LedgerEntry:
         path=path,
         split_adjusted_through=_split_adjusted_through(
             meta.get("split_adjusted_through"), path),
+        accepted=_accepted(meta.get("accepted"), path),
     )
 
 

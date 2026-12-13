@@ -217,6 +217,47 @@ holdings:
     assert not rules.min_health_factor_declared
 
 
+def test_health_factor_step_and_critical_floor_are_parsed(tmp_path):
+    path = tmp_path / "rules.yml"
+    path.write_text(rules_without_holdings() + """
+holdings:
+  stale_after_days: 30
+  max_weight_pct: null
+  min_health_factor: 2.0
+  health_factor_step: 0.05
+  critical_health_factor: 1.3
+""")
+    rules = load_rules(path).holdings
+    assert rules.health_factor_step == Decimal("0.05")
+    assert rules.critical_health_factor == Decimal("1.3")
+
+
+def test_both_are_optional(tmp_path):
+    path = tmp_path / "rules.yml"
+    path.write_text(rules_without_holdings() + """
+holdings:
+  stale_after_days: 30
+  max_weight_pct: null
+  min_health_factor: 2.0
+""")
+    rules = load_rules(path).holdings
+    assert rules.health_factor_step is None and rules.critical_health_factor is None
+
+
+@pytest.mark.parametrize("block, fragment", [
+    ("min_health_factor: 2.0\n  critical_health_factor: 2.0\n", "below"),
+    ("min_health_factor: null\n  critical_health_factor: 1.3\n", "below"),
+    ("min_health_factor: 2.0\n  health_factor_step: 0\n", "positive"),
+])
+def test_health_factor_settings_that_cannot_work_are_refused(tmp_path, block, fragment):
+    path = tmp_path / "rules.yml"
+    path.write_text(rules_without_holdings()
+                    + "\nholdings:\n  stale_after_days: 30\n  max_weight_pct: null\n  "
+                    + block)
+    with pytest.raises(ValueError, match=fragment):
+        load_rules(path)
+
+
 # --- scan ------------------------------------------------------------------
 
 def loan_book(health_factor: Decimal, debt=Decimal("10000")) -> ValuedBook:
@@ -273,16 +314,99 @@ def test_health_factor_fires_below_the_floor():
     assert "38%" in fired[0].message, "1 - 1/1.6 = 37.5%, the room left"
 
 
-def test_health_factor_fires_every_run_it_holds():
-    """No latch: a loan near liquidation is not a fact that goes stale."""
+def _next(result):
+    return {"evidence": result.evidence, "loans": result.loans,
+            "triggers": [{"ticker": t.ticker, "kind": t.kind} for t in result.triggers]}
+
+
+def test_health_factor_fires_once_at_the_same_level():
+    """The same loan at the same factor every night is not news."""
     snap, pr, ledger = equity_book()
     first = evaluate(snap, pr, ledger, {}, rules_hf(Decimal("2.0")), TODAY,
                      declared=loan_book(Decimal("1.6")))
-    previous = {"evidence": first.evidence, "loans": first.loans,
-                "triggers": [{"ticker": t.ticker, "kind": t.kind} for t in first.triggers]}
     second = evaluate(snap, pr, ledger, {}, rules_hf(Decimal("2.0")), TODAY,
-                      previous_state=previous, declared=loan_book(Decimal("1.6")))
-    assert [t for t in second.triggers if t.kind == HEALTH_FACTOR]
+                      previous_state=_next(first), declared=loan_book(Decimal("1.6")))
+    assert not [t for t in second.triggers if t.kind == HEALTH_FACTOR]
+    assert second.loans[0]["health_factor_suppressed"] is True
+
+
+def rules_hf_full(minimum=Decimal("2.0"), step=None, critical=None, rearm="0"):
+    base = rules_hf(minimum)
+    return replace(base,
+                   triggers=replace(base.triggers, rearm_pct=Decimal(rearm)),
+                   holdings=replace(base.holdings, health_factor_step=step,
+                                    critical_health_factor=critical))
+
+
+def hf_run(hf, rules, previous=None):
+    snap, pr, ledger = equity_book()
+    return evaluate(snap, pr, ledger, {}, rules, TODAY, previous_state=previous,
+                    declared=loan_book(Decimal(hf)))
+
+
+def hf_fired(result):
+    return [t for t in result.triggers if t.kind == HEALTH_FACTOR]
+
+
+def test_health_factor_refires_each_tenth_lower_by_default():
+    """renotify_pct 10 is read as 0.1 of health factor when no step is set."""
+    rules = rules_hf_full()
+    first = hf_run("1.60", rules)
+    assert first.loans[0]["health_factor_fired_at"] == "1.60"
+    assert not hf_fired(hf_run("1.51", rules, _next(first)))
+    assert hf_fired(hf_run("1.50", rules, _next(first)))
+
+
+def test_an_explicit_step_overrides_the_default():
+    rules = rules_hf_full(step=Decimal("0.05"))
+    first = hf_run("1.60", rules)
+    assert hf_fired(hf_run("1.55", rules, _next(first)))
+
+
+def test_a_quiet_night_keeps_the_level_it_last_spoke_at():
+    """1.60 -> 1.55 (quiet) -> 1.50: 0.1 below 1.60, so it speaks."""
+    rules = rules_hf_full()
+    first = hf_run("1.60", rules)
+    quiet = hf_run("1.55", rules, _next(first))
+    assert quiet.loans[0]["health_factor_fired_at"] == "1.60"
+    assert hf_fired(hf_run("1.50", rules, _next(quiet)))
+
+
+def test_below_the_critical_floor_it_speaks_every_run():
+    rules = rules_hf_full(critical=Decimal("1.3"))
+    state = None
+    for _ in range(3):
+        result = hf_run("1.25", rules, state)
+        [t] = hf_fired(result)
+        assert t.message.startswith("example: CRITICAL")
+        assert t.detail["critical_health_factor"] == "1.3"
+        assert result.loans[0]["health_factor_critical"] is True
+        state = _next(result)
+
+
+def test_above_the_critical_floor_the_latch_applies_again():
+    rules = rules_hf_full(critical=Decimal("1.3"))
+    critical = hf_run("1.25", rules)
+    recovered = hf_run("1.32", rules, _next(critical))
+    assert not hf_fired(recovered), "1.32 is above 1.25, the level it last spoke at"
+    assert "health_factor_critical" not in recovered.loans[0]
+
+
+def test_a_shallow_recovery_over_the_floor_keeps_the_latch():
+    rules = rules_hf_full(rearm="5")
+    first = hf_run("1.90", rules)
+    # 2.05 is over the 2.0 floor but under 2.10, the floor plus 5%.
+    bobbed = hf_run("2.05", rules, _next(first))
+    assert bobbed.loans[0]["health_factor_rearming"] is True
+    assert not hf_fired(hf_run("1.95", rules, _next(bobbed)))
+
+
+def test_a_real_recovery_clears_the_latch():
+    rules = rules_hf_full(rearm="5")
+    first = hf_run("1.90", rules)
+    clear = hf_run("2.20", rules, _next(first))
+    assert "health_factor_fired_at" not in clear.loans[0]
+    assert hf_fired(hf_run("1.95", rules, _next(clear)))
 
 
 def test_health_factor_is_quiet_at_or_above_the_floor():

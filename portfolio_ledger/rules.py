@@ -42,6 +42,11 @@ class TriggerRules:
     # a position sitting at -38% reports once; this is what re-opens the
     # channel when -38% becomes -50%.
     renotify_pct: Decimal = Decimal("10")
+    # How far a latched condition must recover past its own threshold before
+    # the latch clears and the next breach counts as new. Without it a price
+    # hovering around -25% or a stop reports every time it dips back under.
+    # 0 keeps the old behaviour: the latch clears the first day it is clear.
+    rearm_pct: Decimal = Decimal("0")
 
 
 @dataclass(frozen=True)
@@ -93,6 +98,13 @@ class HoldingsRules:
     # book with loans whose rules made no choice, null included.
     min_health_factor: Decimal | None = None
     min_health_factor_declared: bool = False
+    # How far the health factor must fall below the level it last alerted at
+    # before it alerts again. None: renotify_pct read as hundredths, so the
+    # usual 10 means 0.1.
+    health_factor_step: Decimal | None = None
+    # Below this the health factor alerts every run, latch or not: close
+    # enough to liquidation that a quiet night is not affordable. None: off.
+    critical_health_factor: Decimal | None = None
     # When a ledgered declared holding's price move is out of the ordinary.
     # None disables the check; the flag records whether the key was written,
     # for the same reason as min_health_factor's: run_scan refuses a book that
@@ -145,9 +157,23 @@ def load_rules(path: Path) -> Rules:
         min_health_factor=(None if raw_holdings.get("min_health_factor") is None
                            else _dec(raw_holdings["min_health_factor"])),
         min_health_factor_declared="min_health_factor" in raw_holdings,
+        health_factor_step=(None if raw_holdings.get("health_factor_step") is None
+                            else _dec(raw_holdings["health_factor_step"])),
+        critical_health_factor=(None if raw_holdings.get("critical_health_factor") is None
+                                else _dec(raw_holdings["critical_health_factor"])),
         moves=_moves(raw_holdings.get("moves")),
         moves_declared="moves" in raw_holdings,
     )
+    if holdings is not None and holdings.critical_health_factor is not None:
+        floor = holdings.min_health_factor
+        if floor is None or holdings.critical_health_factor >= floor:
+            raise ValueError(
+                f"{path}: holdings.critical_health_factor "
+                f"({holdings.critical_health_factor}) must sit below "
+                f"holdings.min_health_factor ({floor})")
+    if holdings is not None and holdings.health_factor_step is not None \
+            and holdings.health_factor_step <= 0:
+        raise ValueError(f"{path}: holdings.health_factor_step must be positive")
     return Rules(
         sizing=SizingRules(
             target_count=int(raw["sizing"]["target_count"]),
@@ -159,6 +185,7 @@ def load_rules(path: Path) -> Rules:
             trailing_pct=_dec(t["trailing_pct"]),
             profit_target=None if t.get("profit_target") is None else _dec(t["profit_target"]),
             renotify_pct=_dec(t.get("renotify_pct", 10)),
+            rearm_pct=_dec(t.get("rearm_pct", 0)),
         ),
         harvest=HarvestRules(
             unlock_nav_eur=_dec(raw["harvest"]["unlock_nav_eur"]),

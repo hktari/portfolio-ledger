@@ -28,16 +28,31 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes and upgrade steps.
 | **No price** | no source could price a position; it is never assumed fine | none; see [Prices](#prices) |
 | **Declared-holdings weight** (`crypto_weight`) | positions declared outside IBKR pass `max_weight_pct` of gross NAV | `rules.yml` `holdings.max_weight_pct` |
 | **Stale holdings** | the hand-kept `as_of` in `holdings.yml` is older than `stale_after_days` | `rules.yml` `holdings.stale_after_days` |
-| **Loan health factor** (`health_factor`) | a declared loan's health factor falls below the floor; repeats each run | `rules.yml` `holdings.min_health_factor`; see [Alerts](#alerts) |
+| **Loan health factor** (`health_factor`) | a declared loan's health factor falls below the floor; again each `health_factor_step` lower, and every run below `critical_health_factor` | `rules.yml` `holdings.min_health_factor`; see [Alerts](#alerts) |
 | **Coin move** (`move`) | a ledgered declared coin moves unusually against its own history, raw or in excess of a benchmark | `rules.yml` `holdings.moves`; see [Alerts](#alerts) |
 | **Split restatement** (`split`) | a stock split was found and the scan restated the peak, stop and target for you | ledger `split_adjusted_through`; see [Stock splits](#stock-splits) |
 
 Bands come from live NAV on every run, so they tighten as the portfolio grows.
-The stop, trailing, risk-limit and stale-thesis triggers are edge-triggered:
-a condition is reported when it starts, and again only when it gets
-`renotify_pct` worse - not every night until you act. Over cap, under floor,
-take-profit and the loan health factor repeat each night until the condition
-clears.
+Every trigger with a level follows one rule: it is reported when it starts,
+and again only when it gets `renotify_pct` worse - not every night until you
+act. That covers the stop, trailing, risk limit, over cap, under floor,
+take-profit, `crypto_weight` and the loan health factor. The memory clears
+only once the condition has recovered `rearm_pct` past its threshold, so a
+price bobbing around a line is not news each time it dips back. A stale
+thesis is reported once per `stale_after` date. Data gaps (no price, no
+basis, unledgered) are reported every run.
+
+When you have already answered a condition - holding a sub-scale position on
+purpose, say - record it in the ledger with a date:
+
+```yaml
+accepted:
+  sub_scale: 2027-01-27   # any of sub_scale, concentration, risk_limit, tripwire, take_profit
+```
+
+The scan stays silent on that kind until the date, keeps it in the evidence
+(`<kind>_accepted_until`), and reports it again the day after if it still
+holds. Staleness is acknowledged by moving `stale_after` instead.
 
 A level is a reason to review the thesis, not a sell signal.
 
@@ -104,9 +119,7 @@ The first run fires `tripwire` (XDRN, XBOT, XCHP), `risk_limit` (XBOT),
 (XTNY). It writes the alert to `portfolios/sample/reviews/` and the evidence
 to `portfolios/sample/state/`. The sample does not cover every trigger: the
 loan, move, split and declared-holdings triggers are not in it.
-Run it twice to see edge-triggering: the second alert carries only
-`concentration`, `take_profit` and `sub_scale`. Take-profit is level-triggered
-by design and repeats until the target moves; the rest are edge-triggered.
+Run it twice to see the latching: the second run reports nothing new.
 
 `python -m portfolio_ledger` is the same command.
 
@@ -174,7 +187,11 @@ A `loans:` block in the same file declares debt secured on those coins. NAV is
 net of it, `crypto_weight` is still measured on the gross sleeve, and the
 health factor (threshold-weighted collateral over debt) is recomputed from live
 prices every run. A `health_factor` alert fires below
-`holdings.min_health_factor` in `rules.yml`. A book that declares a loan must
+`holdings.min_health_factor` in `rules.yml`, then again each time the factor
+is `holdings.health_factor_step` lower than where it last alerted (unset, it
+reads `renotify_pct` as hundredths, so 10 means 0.1). Below the optional
+`holdings.critical_health_factor`, which must sit under the floor, it alerts
+every run until the factor recovers. A book that declares a loan must
 set that key, or set it to `null` to report the loan without alerting;
 otherwise the run exits 2. The lender is just a label, and the liquidation
 threshold per collateral asset is yours to declare. A repaid loan is deleted

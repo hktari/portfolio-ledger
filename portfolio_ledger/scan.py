@@ -92,14 +92,6 @@ def update_peaks(peaks: dict[str, str], quotes: dict) -> dict[str, str]:
     return updated
 
 
-def reported_previously(previous_state: dict | None, ticker: str, kind: str) -> bool:
-    """Did the previous scan already carry this trigger for this ticker?"""
-    for trigger in (previous_state or {}).get("triggers") or ():
-        if trigger.get("ticker") == ticker and trigger.get("kind") == kind:
-            return True
-    return False
-
-
 def fired_at(previous_state: dict | None, ticker: str, key: str) -> Decimal | None:
     """The level a latched trigger last actually fired at, or None.
 
@@ -131,7 +123,7 @@ def should_fire(level: Decimal, last: Decimal | None, renotify_pct: Decimal) -> 
 
 
 def latch(record: dict, key: str, level: Decimal, last: Decimal | None,
-          renotify_pct: Decimal) -> bool:
+          renotify_pct: Decimal, places: Decimal = Decimal("0.1")) -> bool:
     """Decide, then record the decision on the evidence row either way.
 
     requires silence to be provable. A suppressed trigger therefore
@@ -139,10 +131,67 @@ def latch(record: dict, key: str, level: Decimal, last: Decimal | None,
     is an attributable decision rather than an absence.
     """
     fire = should_fire(level, last, renotify_pct)
-    record[key] = str(level.quantize(Decimal("0.1"))) if fire else str(last)
+    record[key] = str(level.quantize(places)) if fire else str(last)
     if not fire:
         record[key.replace("_fired_at", "_suppressed")] = True
     return fire
+
+
+def judge(record: dict, key: str, *, breached: bool, level: Decimal,
+          last: Decimal | None, renotify_pct: Decimal, cleared: bool,
+          accepted: dt.date | None = None, places: Decimal = Decimal("0.1")) -> bool:
+    """The one firing rule every condition with a level goes through.
+
+    Fire on entering the condition, then again only when it is `renotify_pct`
+    worse than where it last spoke (see latch). The latch outlives the
+    condition until it has `cleared` - recovered past the threshold by the
+    rules' rearm margin - so a price hovering around a line does not report
+    every dip as news. `accepted` is a ledger date until which the holder has
+    already answered this condition: it stays in the evidence, silently, and
+    no latch is kept, so the day after the date it fires again if it holds.
+    """
+    if breached and accepted is not None:
+        record[key.replace("_fired_at", "_accepted_until")] = accepted.isoformat()
+        return False
+    if breached:
+        return latch(record, key, level, last, renotify_pct, places)
+    if last is not None and not cleared:
+        record[key] = str(last)
+        record[key.replace("_fired_at", "_rearming")] = True
+    return False
+
+
+def _loan_fired_at(previous_state: dict | None, loan_id: str) -> Decimal | None:
+    for row in (previous_state or {}).get("loans") or ():
+        if row.get("id") == loan_id and row.get("health_factor_fired_at") is not None:
+            return Decimal(str(row["health_factor_fired_at"]))
+    return None
+
+
+def _sleeve_fired_at(previous_state: dict | None, key: str) -> Decimal | None:
+    """A sleeve-level latch, stamped on every declared row (there is no sleeve row)."""
+    for row in (previous_state or {}).get("evidence") or ():
+        if row.get("provenance") == MANUAL_PROVENANCE and row.get(key) is not None:
+            return Decimal(str(row[key]))
+    return None
+
+
+def _previous_row(previous_state: dict | None, ticker: str) -> dict:
+    for row in (previous_state or {}).get("evidence") or ():
+        if row.get("ticker") == ticker:
+            return row
+    return {}
+
+
+def _carry_latches(record: dict, previous_state: dict | None, ticker: str) -> None:
+    """An unpriced day judges nothing, so it must not forget what was judged.
+
+    Without this one failed quote clears every latch on the ticker and the
+    next priced day re-reports all of them as new.
+    """
+    for key, value in _previous_row(previous_state, ticker).items():
+        if key.endswith("_fired_at") or key == "stale_after":
+            record[key] = value
 
 
 def _pct(value: Decimal) -> str:
@@ -275,7 +324,9 @@ def evaluate(snapshot, prices: PriceResult, ledger: dict, peaks: dict,
         quote = prices.quotes.get(position.symbol)
 
         if quote is None:
-            evidence.append({"ticker": ticker, "status": NO_PRICE})
+            row = {"ticker": ticker, "status": NO_PRICE}
+            _carry_latches(row, previous_state, ticker)
+            evidence.append(row)
             triggers.append(Trigger(
                 ticker, NO_PRICE,
                 f"{ticker}: no price from any source - NOT evaluated",
@@ -284,12 +335,14 @@ def evaluate(snapshot, prices: PriceResult, ledger: dict, peaks: dict,
             continue
 
         if currency_mismatch(position, quote):
-            evidence.append({
+            row = {
                 "ticker": ticker, "status": NO_PRICE, "reason": "currency_mismatch",
                 "quote_currency": quote.currency,
                 "position_currency": position.currency,
                 "source": quote.source,
-            })
+            }
+            _carry_latches(row, previous_state, ticker)
+            evidence.append(row)
             triggers.append(Trigger(
                 ticker, NO_PRICE,
                 f"{ticker}: quote came back in {quote.currency} but the position is "
@@ -348,10 +401,16 @@ def evaluate(snapshot, prices: PriceResult, ledger: dict, peaks: dict,
             evidence.append(record)
             continue
 
-        if has_basis and pnl_pct <= rules.triggers.risk_limit_pct and latch(
-            record, "risk_limit_fired_at", pnl_pct,
-            fired_at(previous_state, ticker, "risk_limit_fired_at"),
-            rules.triggers.renotify_pct,
+        renotify = rules.triggers.renotify_pct
+        rearm = rules.triggers.rearm_pct
+
+        if has_basis and judge(
+            record, "risk_limit_fired_at",
+            breached=pnl_pct <= rules.triggers.risk_limit_pct, level=pnl_pct,
+            last=fired_at(previous_state, ticker, "risk_limit_fired_at"),
+            renotify_pct=renotify,
+            cleared=pnl_pct > rules.triggers.risk_limit_pct + rearm,
+            accepted=entry.accepted_until(RISK_LIMIT, today),
         ):
             triggers.append(Trigger(
                 ticker, RISK_LIMIT,
@@ -362,13 +421,18 @@ def evaluate(snapshot, prices: PriceResult, ledger: dict, peaks: dict,
             ))
 
         # Normalise so lower is worse for both operators: a "<=" stop worsens as
-        # price falls below it, a ">=" stop as price rises above it.
-        if entry.stop and entry.stop.is_breached(price) and latch(
+        # price falls below it, a ">=" stop as price rises above it. The level
+        # is the % past the stop, so it is 0 on the line and `rearm` clear of it.
+        stop_level = None
+        if entry.stop:
+            stop_level = ((price / entry.stop.value - 1) * 100 if entry.stop.op == "<="
+                          else (entry.stop.value / price - 1) * 100)
+        if entry.stop and judge(
             record, "stop_fired_at",
-            (price / entry.stop.value - 1) * 100 if entry.stop.op == "<="
-            else (entry.stop.value / price - 1) * 100,
-            fired_at(previous_state, ticker, "stop_fired_at"),
-            rules.triggers.renotify_pct,
+            breached=entry.stop.is_breached(price), level=stop_level,
+            last=fired_at(previous_state, ticker, "stop_fired_at"),
+            renotify_pct=renotify, cleared=stop_level > rearm,
+            accepted=entry.accepted_until(TRIPWIRE, today),
         ):
             triggers.append(Trigger(
                 ticker, TRIPWIRE,
@@ -378,12 +442,19 @@ def evaluate(snapshot, prices: PriceResult, ledger: dict, peaks: dict,
                 {"price": str(price), "stop": str(entry.stop.value)},
             ))
 
-        # Level-triggered on purpose, unlike every other price level here. The
-        # three answers - trim, close, hold and raise - each move the ledger's
-        # target (a close removes the position), so the ledger edit is what
-        # silences it. A latch would let one unanswered alert go quiet.
+        # Latched like every other level: it speaks on reaching the target and
+        # again `renotify` further above it. Each answer - trim, close, hold and
+        # raise - moves the ledger's target, and "hold for now" is `accepted`.
         if entry.target and entry.target.is_breached(price):
             record["target"] = str(entry.target.value)
+        target_level = (entry.target.value / price - 1) * 100 if entry.target else None
+        if entry.target and judge(
+            record, "take_profit_fired_at",
+            breached=entry.target.is_breached(price), level=target_level,
+            last=fired_at(previous_state, ticker, "take_profit_fired_at"),
+            renotify_pct=renotify, cleared=target_level > rearm,
+            accepted=entry.accepted_until(TAKE_PROFIT, today),
+        ):
             triggers.append(Trigger(
                 ticker, TAKE_PROFIT,
                 f"{ticker}: price {price} reached target {entry.target.value} - "
@@ -396,10 +467,13 @@ def evaluate(snapshot, prices: PriceResult, ledger: dict, peaks: dict,
         if peak > 0:
             from_peak = (price / peak - 1) * 100
             record["from_peak_pct"] = str(from_peak.quantize(Decimal("0.1")))
-            if from_peak <= rules.triggers.trailing_pct and latch(
-                record, "trailing_fired_at", from_peak,
-                fired_at(previous_state, ticker, "trailing_fired_at"),
-                rules.triggers.renotify_pct,
+            if judge(
+                record, "trailing_fired_at",
+                breached=from_peak <= rules.triggers.trailing_pct, level=from_peak,
+                last=fired_at(previous_state, ticker, "trailing_fired_at"),
+                renotify_pct=renotify,
+                cleared=from_peak > rules.triggers.trailing_pct + rearm,
+                accepted=entry.accepted_until(TRIPWIRE, today),
             ):
                 triggers.append(Trigger(
                     ticker, TRIPWIRE,
@@ -408,13 +482,31 @@ def evaluate(snapshot, prices: PriceResult, ledger: dict, peaks: dict,
                     {"from_peak_pct": str(from_peak), "peak": str(peak)},
                 ))
 
-        if band == OVER_CAP:
+        # Bands are latched like prices: the floor and cap move with equity NAV,
+        # so a position near either line would otherwise flap in and out, and a
+        # held decision ("hold it sub-scale") would repeat every run. Levels are
+        # the % inside the line, 0 on it, negative past it.
+        over_level = (bands.cap / value - 1) * 100 if value else Decimal(0)
+        under_level = (value / bands.floor - 1) * 100 if bands.floor else Decimal(0)
+        if judge(
+            record, "concentration_fired_at",
+            breached=band == OVER_CAP, level=over_level,
+            last=fired_at(previous_state, ticker, "concentration_fired_at"),
+            renotify_pct=renotify, cleared=over_level > rearm,
+            accepted=entry.accepted_until(CONCENTRATION, today),
+        ):
             triggers.append(Trigger(
                 ticker, CONCENTRATION,
                 f"{ticker}: {value:.0f} EUR is above the {bands.cap:.0f} cap - trim to cap",
                 {"value": str(value), "cap": str(bands.cap)},
             ))
-        elif band == SUB_SCALE_BAND:
+        if judge(
+            record, "sub_scale_fired_at",
+            breached=band == SUB_SCALE_BAND, level=under_level,
+            last=fired_at(previous_state, ticker, "sub_scale_fired_at"),
+            renotify_pct=renotify, cleared=under_level > rearm,
+            accepted=entry.accepted_until(SUB_SCALE, today),
+        ):
             triggers.append(Trigger(
                 ticker, SUB_SCALE,
                 f"{ticker}: {value:.0f} EUR is below the {bands.floor:.0f} floor - "
@@ -422,14 +514,15 @@ def evaluate(snapshot, prices: PriceResult, ledger: dict, peaks: dict,
                 {"value": str(value), "floor": str(bands.floor)},
             ))
 
-        # Edge-triggered: reported once, on the day it elapses,
-        # then owned by the monthly review. Level-triggered, this emailed and
-        # opened an issue every weekday until the ledger was hand-edited -
-        # exactly the alert fatigue that gets alerts ignored. The evidence
-        # row carries the condition either way, so suppression stays provable.
+        # Reported once per stale_after date, then owned by the review. Read
+        # from the previous *evidence*, which carries the elapsed date every
+        # run it holds: the previous triggers list only holds what fired, so
+        # it read empty after one quiet day and this fired every other scan.
+        # Moving stale_after to a new date that later elapses reports again.
         if entry.stale_after.is_elapsed(today):
             record["stale_after"] = str(entry.stale_after.date)
-            already = reported_previously(previous_state, ticker, STALENESS)
+            already = (_previous_row(previous_state, ticker).get("stale_after")
+                       == record["stale_after"])
             record["staleness_reported_previously"] = already
             if not already:
                 triggers.append(Trigger(
@@ -487,14 +580,10 @@ def evaluate(snapshot, prices: PriceResult, ledger: dict, peaks: dict,
                 "weight_basis": "crypto",
             }
             if stale_holdings:
-                # Edge-triggered, like ledger staleness just above - but NOT
-                # via reported_previously, which reads the previous *triggers*
-                # list. That list only contains what fired, so one suppressed
-                # day already reads empty and the condition re-fires the day
-                # after - the exact oscillation left alone (by design) in the
-                # ledger path. This flag is written to the evidence every run
-                # the condition holds, fired or not, so the next run can still
-                # see it and suppression stays provable rather than a gap.
+                # Edge-triggered, like ledger staleness above, and for the same
+                # reason read from the evidence rather than the triggers list:
+                # this flag is written every run the condition holds, fired or
+                # not, so the next run can still see it.
                 record["stale_holdings_reported"] = True
             # A ledger is the opt-in. The benchmark and other unledgered coins have none, and their moves
             # are the market rather than an event to research.
@@ -514,7 +603,21 @@ def evaluate(snapshot, prices: PriceResult, ledger: dict, peaks: dict,
             # reads as more crypto when it is only more leverage.
             if holdings_rules.max_weight_pct is not None and nav_gross:
                 weight = nav_declared / nav_gross * 100
-                if weight > holdings_rules.max_weight_pct:
+                # Points of headroom under the cap: lower is worse, 0 on it.
+                headroom = holdings_rules.max_weight_pct - weight
+                sleeve: dict = {}
+                fire = judge(
+                    sleeve, "crypto_weight_fired_at",
+                    breached=weight > holdings_rules.max_weight_pct, level=headroom,
+                    last=_sleeve_fired_at(previous_state, "crypto_weight_fired_at"),
+                    renotify_pct=rules.triggers.renotify_pct,
+                    cleared=headroom > rules.triggers.rearm_pct,
+                )
+                # Stamped on every declared row, as stale_holdings is.
+                for row in evidence:
+                    if row.get("provenance") == MANUAL_PROVENANCE:
+                        row.update(sleeve)
+                if fire:
                     triggers.append(Trigger(
                         "DECLARED", CRYPTO_WEIGHT,
                         f"declared holdings are {weight:.0f}% of NAV, above the "
@@ -549,7 +652,7 @@ def evaluate(snapshot, prices: PriceResult, ledger: dict, peaks: dict,
     for loan in (declared.loans if declared is not None else ()):
         hf = loan.health_factor
         drop = loan.liquidation_drop_pct
-        loans.append({
+        loan_row = {
             "id": loan.id,
             "lender": loan.lender,
             "currency": loan.currency,
@@ -557,21 +660,51 @@ def evaluate(snapshot, prices: PriceResult, ledger: dict, peaks: dict,
             "debt_base": str(loan.debt_base.quantize(Decimal("0.01"))),
             "health_factor": None if hf is None else str(hf.quantize(Decimal("0.01"))),
             "liquidation_drop_pct": None if drop is None else str(drop.quantize(Decimal("0.1"))),
-        })
+        }
+        loans.append(loan_row)
         minimum = rules.holdings.min_health_factor if rules.holdings is not None else None
-        # Not latched, unlike stale_holdings: a loan near liquidation is a
-        # condition that worsens by the hour, not a fact that goes stale, so
-        # it repeats every run it holds. An unknown health factor fires
-        # nothing here - its unpriced collateral is already a gap.
-        if minimum is not None and hf is not None and hf < minimum:
+        if minimum is None or hf is None:
+            # An unknown health factor fires nothing: its unpriced collateral
+            # is already a gap.
+            continue
+        # Latched on the factor itself: it speaks below the floor and again
+        # each `step` lower (a falling loan is news; the same loan at the same
+        # factor every night is not). It clears once the factor is `rearm` %
+        # above the floor. Under the critical floor it speaks every run.
+        step = rules.holdings.health_factor_step
+        if step is None:
+            step = rules.triggers.renotify_pct / 100
+        critical = rules.holdings.critical_health_factor
+        fire = judge(
+            loan_row, "health_factor_fired_at",
+            breached=hf < minimum, level=hf.quantize(Decimal("0.01")),
+            last=_loan_fired_at(previous_state, loan.id),
+            renotify_pct=step,
+            cleared=hf >= minimum * (1 + rules.triggers.rearm_pct / 100),
+            places=Decimal("0.01"),
+        )
+        is_critical = critical is not None and hf < critical
+        if is_critical:
+            loan_row["health_factor_critical"] = True
+            if not fire:
+                # The latch keeps its level; this run speaks anyway.
+                loan_row["health_factor_fired_at"] = str(hf.quantize(Decimal("0.01")))
+                loan_row.pop("health_factor_suppressed", None)
+        if fire or is_critical:
+            detail = {"health_factor": str(hf.quantize(Decimal("0.01"))),
+                      "min_health_factor": str(minimum),
+                      "liquidation_drop_pct": str(drop.quantize(Decimal("0.1")))}
+            if is_critical:
+                detail["critical_health_factor"] = str(critical)
             triggers.append(Trigger(
                 loan.id, HEALTH_FACTOR,
-                f"{loan.id}: health factor {hf:.2f}, below the {minimum} floor - "
-                f"the collateral can fall {drop:.0f}% together before {loan.lender} "
-                "liquidates it",
-                {"health_factor": str(hf.quantize(Decimal("0.01"))),
-                 "min_health_factor": str(minimum),
-                 "liquidation_drop_pct": str(drop.quantize(Decimal("0.1")))},
+                (f"{loan.id}: CRITICAL - health factor {hf:.2f}, below the {critical} "
+                 "critical floor, repeated every run until it recovers - "
+                 if is_critical else
+                 f"{loan.id}: health factor {hf:.2f}, below the {minimum} floor - ")
+                + f"the collateral can fall {drop:.0f}% together before "
+                f"{loan.lender} liquidates it",
+                detail,
             ))
 
     return ScanResult(triggers=triggers, evidence=evidence,

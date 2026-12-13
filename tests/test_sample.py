@@ -67,7 +67,7 @@ def test_the_sample_runs_offline_and_fires_its_triggers(tmp_path, capsys):
 
 
 def test_sample_target_fires_take_profit(tmp_path):
-    """XGRD trades at 220 against a ledger target of 200: level-triggered."""
+    """XGRD trades at 220 against a ledger target of 200."""
     root = tmp_path
     shutil.copytree(SAMPLE, root / "portfolios" / "sample",
                     ignore=shutil.ignore_patterns("last_scan.json", "peaks.json",

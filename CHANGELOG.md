@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.0
+
+- One firing rule for every trigger with a level: reported when it starts, again only `renotify_pct` worse. Sub-scale, concentration, take-profit, `crypto_weight` and the loan health factor used to repeat every run.
+- `rearm_pct` in `triggers`: a latch clears only once the condition has recovered that far past its threshold. Default 0, the old behaviour.
+- Ledger `accepted:` maps a trigger kind to a date; the scan is silent on it until then and reports it again the day after.
+- Fix: a stale thesis was reported every other scan, because the check read the previous run's triggers instead of its evidence. It is now reported once per `stale_after` date.
+- An unpriced day carries the previous latches forward instead of clearing them.
+- Health factor: alerts again each `holdings.health_factor_step` lower (default 0.1, from `renotify_pct`), and every run below the optional `holdings.critical_health_factor`.
+
+### Upgrading from 0.2.0
+
+- Add `rearm_pct` to `triggers` (the sample uses 5); without it a latch still clears the first day it is clear.
+- The first 0.3.0 run reports each standing sub-scale, concentration, take-profit and health-factor condition once more, as new, because 0.2.0 kept no memory for them.
+- A health-factor breach that does not get worse is now reported once; it repeats 0.1 lower, or every run under `critical_health_factor` if you set one.
+
 ## 0.2.0
 
 - Take-profit: a ledger `target` fires a `take_profit` alert while price is at or above it.

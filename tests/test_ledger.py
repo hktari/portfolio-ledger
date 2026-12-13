@@ -170,3 +170,27 @@ def test_a_bad_split_adjusted_through_is_refused(tmp_path):
     text = VALID.replace("wiki:", "split_adjusted_through: soon\nwiki:")
     with pytest.raises(LedgerError, match="split_adjusted_through"):
         parse_entry(write(tmp_path, text))
+
+
+def with_front(text, block):
+    return text.replace("---\n## Thesis", block + "---\n## Thesis")
+
+
+def test_accepted_parses_kinds_to_dates(tmp_path):
+    path = write(tmp_path, with_front(VALID, "accepted:\n  sub_scale: 2027-01-27\n  tripwire: 2026-12-31\n"))
+    entry = parse_entry(path)
+    assert entry.accepted == {"sub_scale": dt.date(2027, 1, 27),
+                              "tripwire": dt.date(2026, 12, 31)}
+    assert entry.accepted_until("sub_scale", dt.date(2027, 1, 27)) == dt.date(2027, 1, 27)
+    assert entry.accepted_until("sub_scale", dt.date(2027, 1, 28)) is None
+
+
+@pytest.mark.parametrize("block, fragment", [
+    ("accepted:\n  staleness: 2027-01-01\n", "stale_after"),
+    ("accepted:\n  no_price: 2027-01-01\n", "must be one of"),
+    ("accepted:\n  sub_scale: someday\n", "not a date"),
+    ("accepted: [sub_scale]\n", "map a trigger kind"),
+])
+def test_accepted_refuses_what_it_cannot_honour(tmp_path, block, fragment):
+    with pytest.raises(LedgerError, match=fragment):
+        parse_entry(write(tmp_path, with_front(VALID, block)))

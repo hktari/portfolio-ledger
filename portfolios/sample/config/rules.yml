@@ -15,6 +15,7 @@ triggers:
   trailing_pct: -25     # drop from the highest close since the position opened
   profit_target: null   # deliberately off: the scan raises reviews, not sells
   renotify_pct: 10      # a latched trigger speaks again only 10 points worse
+  rearm_pct: 5          # ...and forgets it fired only once 5 points clear of the line
 
 harvest:
   unlock_nav_eur: 100000
@@ -38,6 +39,8 @@ prices:
 #   stale_after_days: 30
 #   max_weight_pct: 30
 #   min_health_factor: 1.5   # only with a loans: block; null = report, no alert
+#   health_factor_step: 0.1        # optional: alert again each 0.1 lower
+#   critical_health_factor: 1.2    # optional: below this, alert every run
 #   moves:                  # only for declared coins that have a ledger; null = off
 #     benchmark: XBM-USD    # quote symbol the move is also judged against
 #     lookback_days: 90     # history that defines "ordinary"
