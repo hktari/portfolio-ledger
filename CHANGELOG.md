@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
 - Stock moves: a ledgered equity alerts on an unusual move, up or down, judged against its own history raw and in excess of a benchmark - the same `move` trigger as the coins'. Thresholds in a new top-level `moves:` block in `rules.yml`; a ledger may set its own `benchmark:`.
 - `move` is an `accepted:` kind, for equities and coins alike.
