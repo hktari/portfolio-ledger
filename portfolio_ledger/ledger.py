@@ -22,7 +22,7 @@ _OR = re.compile(r"^\s*or\s+|\s+or\s*$")
 # Trigger kinds a ledger may accept until a date. Staleness is not one:
 # moving `stale_after` is already how a thesis review is acknowledged.
 # Strings rather than imports from scan.py, which imports this module.
-ACCEPTABLE = ("sub_scale", "concentration", "risk_limit", "tripwire", "take_profit")
+ACCEPTABLE = ("sub_scale", "concentration", "risk_limit", "tripwire", "take_profit", "move")
 
 
 class LedgerError(Exception):
@@ -67,6 +67,10 @@ class LedgerEntry:
     # condition, recorded where decisions live, so the scan stops repeating
     # what was already answered. It speaks again the day after.
     accepted: dict[str, dt.date] = field(default_factory=dict)
+    # Quote symbol the move check measures this holding's excess against, in
+    # place of the rules' default - a sector fund for a sector name, a local
+    # index for a non-US listing. None: the rules' benchmark.
+    benchmark: str | None = None
 
     def accepted_until(self, kind: str, today: dt.date) -> dt.date | None:
         until = self.accepted.get(kind)
@@ -137,6 +141,14 @@ def _split_adjusted_through(raw, path: Path) -> dt.date | None:
         raise LedgerError(f"{path}: split_adjusted_through is not a date: {raw!r}") from exc
 
 
+def _benchmark(raw, path: Path) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise LedgerError(f"{path}: benchmark must be a quote symbol, got {raw!r}")
+    return raw.strip()
+
+
 def _accepted(raw, path: Path) -> dict[str, dt.date]:
     if raw is None:
         return {}
@@ -197,6 +209,7 @@ def parse_entry(path: Path) -> LedgerEntry:
         split_adjusted_through=_split_adjusted_through(
             meta.get("split_adjusted_through"), path),
         accepted=_accepted(meta.get("accepted"), path),
+        benchmark=_benchmark(meta.get("benchmark"), path),
     )
 
 

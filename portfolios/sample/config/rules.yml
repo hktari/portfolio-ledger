@@ -33,6 +33,24 @@ prices:
   primary: yahoo
   fallback_us: finnhub
 
+# When a ledgered equity's price moves out of the ordinary, up or down - the
+# run that stops short of a target, the drop that has not reached a stop yet.
+# Each horizon's move is judged against the stock's own last `lookback_days`
+# of moves over the same horizon, raw and in excess of the benchmark, and
+# alerts when either is `z_threshold` standard deviations out AND at least
+# `min_move_pct` in size. A ledger may name its own `benchmark:` (a sector
+# fund, a local index) in place of the one here.
+# Required once the book holds a ledgered equity: write the block, or null to
+# scan without move alerts. Off in this sample only because its offline price
+# file carries no daily history; armed, every ticker would report a gap.
+moves: null
+# moves:
+#   benchmark: SPY          # quote symbol the excess is measured against
+#   lookback_days: 365      # history that defines "ordinary"
+#   horizons_days: [1, 7, 30]
+#   z_threshold: 3
+#   min_move_pct: 20
+
 # Optional: thresholds for positions held outside IBKR, declared in
 # holdings.yml next to portfolio.yml. Required as soon as that file exists.
 # holdings:

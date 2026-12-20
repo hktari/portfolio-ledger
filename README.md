@@ -29,6 +29,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes and upgrade steps.
 | **Declared-holdings weight** (`crypto_weight`) | positions declared outside IBKR pass `max_weight_pct` of gross NAV | `rules.yml` `holdings.max_weight_pct` |
 | **Stale holdings** | the hand-kept `as_of` in `holdings.yml` is older than `stale_after_days` | `rules.yml` `holdings.stale_after_days` |
 | **Loan health factor** (`health_factor`) | a declared loan's health factor falls below the floor; again each `health_factor_step` lower, and every run below `critical_health_factor` | `rules.yml` `holdings.min_health_factor`; see [Alerts](#alerts) |
+| **Stock move** (`move`) | a ledgered equity moves unusually, up or down, against its own history, raw or in excess of a benchmark - the run that stops short of the target included | `rules.yml` `moves`, ledger `benchmark`; see [Alerts](#alerts) |
 | **Coin move** (`move`) | a ledgered declared coin moves unusually against its own history, raw or in excess of a benchmark | `rules.yml` `holdings.moves`; see [Alerts](#alerts) |
 | **Split restatement** (`split`) | a stock split was found and the scan restated the peak, stop and target for you | ledger `split_adjusted_through`; see [Stock splits](#stock-splits) |
 
@@ -47,7 +48,7 @@ purpose, say - record it in the ledger with a date:
 
 ```yaml
 accepted:
-  sub_scale: 2027-01-27   # any of sub_scale, concentration, risk_limit, tripwire, take_profit
+  sub_scale: 2027-01-27   # any of sub_scale, concentration, risk_limit, tripwire, take_profit, move
 ```
 
 The scan stays silent on that kind until the date, keeps it in the evidence
@@ -197,15 +198,40 @@ otherwise the run exits 2. The lender is just a label, and the liquidation
 threshold per collateral asset is yours to declare. A repaid loan is deleted
 from the file, never left at zero.
 
+Every ledgered equity is judged by the `move` trigger against the top-level
+`moves:` block in `rules.yml`:
+
+```yaml
+moves:
+  benchmark: SPY          # the excess is measured against this quote symbol
+  lookback_days: 365      # history that defines "ordinary"
+  horizons_days: [1, 7, 30]
+  z_threshold: 3          # standard deviations out...
+  min_move_pct: 20        # ...and at least this big
+```
+
+Each horizon's move is judged against the stock's own moves over the same
+horizon in the lookback, raw and in excess of the benchmark; it fires when
+either reading clears both the z-score and the minimum size, labelled
+`stock-specific` or `with the market`. Horizons are calendar days and a
+window starts at the last close on or before its start date, so Monday's
+1-day move is measured from Friday's close. A ledger may name its own
+`benchmark:` - a sector fund for a sector name, a local index for a non-US
+listing - in place of the default. A book holding ledgered equities must set
+the block or write `moves: null`, otherwise the run exits 2. Once a move has
+spoken it is quiet for the rest of the longest horizon unless it reverses or
+goes `renotify_pct` further; `accepted: {move: <date>}` silences it until
+the date. The numbers are your risk tolerance: replay before choosing them.
+
 Give a declared coin a ledger (`ledger/CRYPTO-<SYMBOL>.md`) and it is opted
-into the `move` trigger: each horizon's price move is judged against the
+into the same `move` trigger: each horizon's price move is judged against the
 coin's own history, raw and in excess of a benchmark symbol. It fires only
 past both a z-score and a minimum size, thresholds under `holdings.moves` in
 `rules.yml` (set them, or `null`, once any declared coin is ledgered, or the
 run exits 2). Fired moves are appended to `state/moves.jsonl`. Replay the
-history with `python -m portfolio_ledger.moves --portfolio <name> --ticker
-<TICKER>` (`--root`, and `--prices-json` for a table with a `closes` history
-per symbol).
+history of either kind with `python -m portfolio_ledger.moves --portfolio <name>
+--ticker <TICKER>` (`--root`, and `--prices-json` for a table with a `closes`
+history per symbol).
 
 ### Stock splits
 

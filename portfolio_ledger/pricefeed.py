@@ -177,10 +177,12 @@ class YahooSource:
     def get_closes(self, symbol: str, days: int) -> dict[dt.date, Decimal] | None:
         """Daily closes for the last `days` days, keyed by UTC date. None on failure.
 
-        For the move check on declared coins, which trade every calendar day
-        and which Yahoo stamps at 00:00 UTC. The latest bar is today's,
-        still forming, so its "close" is the live price - which is the move
-        the scan should judge.
+        For the move check. Coins trade every calendar day and Yahoo stamps
+        them at 00:00 UTC; the latest bar is today's, still forming, so its
+        "close" is the live price - which is the move the scan should judge.
+        A listing is stamped at its session open, which for an exchange east
+        of UTC (ASX opens 23:00 UTC the day before) is yesterday in UTC, so
+        the date is taken in the exchange's own time from meta.gmtoffset.
         """
         url = (
             "https://query1.finance.yahoo.com/v8/finance/chart/"
@@ -195,11 +197,12 @@ class YahooSource:
             quotes = (results[0].get("indicators") or {}).get("quote") or []
             if not quotes:
                 return None
+            offset = int((results[0].get("meta") or {}).get("gmtoffset") or 0)
             closes = {}
             for stamp, close in zip(stamps, quotes[0].get("close") or []):
                 value = _decimal(close)
                 if value is not None:
-                    day = dt.datetime.fromtimestamp(stamp, dt.timezone.utc).date()
+                    day = dt.datetime.fromtimestamp(stamp + offset, dt.timezone.utc).date()
                     closes[day] = value
             return closes or None
         except Exception:

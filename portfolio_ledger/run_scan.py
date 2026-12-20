@@ -24,7 +24,7 @@ from portfolio_ledger.pricefeed import (
 from portfolio_ledger.portfolio import load as load_portfolio
 from portfolio_ledger.rules import load_rules
 from portfolio_ledger.scan import (
-    MANUAL_PROVENANCE, MOVE, currency_mismatch, evaluate, update_peaks,
+    MANUAL_PROVENANCE, MOVE, benchmark_for, currency_mismatch, evaluate, update_peaks,
 )
 from portfolio_ledger.splits import apply_splits, load_book, save_book
 
@@ -226,6 +226,16 @@ def main(argv=None, root: Path | None = None) -> int:
                 "thresholds, or null to keep the ledger without move alerts"
             )
 
+        # And for equities, where every held name is meant to have a ledger:
+        # a book holding one must say what counts as an unusual move, or null.
+        ledgered_equities = [p for p in snapshot.positions if p.ticker in ledger]
+        if ledgered_equities and not rules.moves_declared:
+            raise ValueError(
+                f"{pdir / 'config' / 'rules.yml'} sets no 'moves:' block for the "
+                "ledgered equities - set the thresholds, or null to scan without "
+                "move alerts"
+            )
+
         if args.prices_json:
             # Offline: the file is the only source, so nothing reaches the
             # network and a symbol missing from it is a gap like any other.
@@ -301,17 +311,33 @@ def main(argv=None, root: Path | None = None) -> int:
             lambda p, since: fetch_high_since(symbol_for[p.symbol], since, sources),
         )
 
-        # Daily closes for each ledgered coin and the benchmark it is judged
+        # Daily closes for each ledgered holding and the benchmark it is judged
         # against. A failed fetch is left out, and evaluate reports it as a gap.
-        histories = {}
-        move_rules = rules.holdings.moves if rules.holdings is not None else None
-        if move_rules is not None and ledgered_declared:
+        # Keyed by ticker for holdings and by quote symbol for benchmarks.
+        wanted: dict[str, tuple[str, int]] = {}
+
+        def want(key: str, symbol: str, move_rules) -> None:
             days = move_rules.lookback_days + max(move_rules.horizons_days) + 1
-            for symbol, key in ([(h.quote_symbol, h.ticker) for h in ledgered_declared]
-                                + [(move_rules.benchmark, move_rules.benchmark)]):
-                closes = fetch_closes(symbol, days, sources)
-                if closes:
-                    histories[key] = closes
+            _, known = wanted.get(key, (symbol, 0))
+            wanted[key] = (symbol, max(days, known))
+
+        coin_rules = rules.holdings.moves if rules.holdings is not None else None
+        if coin_rules is not None:
+            for h in ledgered_declared:
+                want(h.ticker, h.quote_symbol, coin_rules)
+                bench = benchmark_for(ledger.get(h.ticker), coin_rules)
+                want(bench, bench, coin_rules)
+        if rules.moves is not None:
+            for p in snapshot.positions:
+                if p.ticker in ledger:
+                    want(p.ticker, symbol_for[p.symbol], rules.moves)
+                    bench = benchmark_for(ledger.get(p.ticker), rules.moves)
+                    want(bench, bench, rules.moves)
+        histories = {}
+        for key, (symbol, days) in wanted.items():
+            closes = fetch_closes(symbol, days, sources)
+            if closes:
+                histories[key] = closes
 
         state_path = pdir / "state" / "last_scan.json"
         # Read before writing: edge-triggered staleness needs yesterday's state.

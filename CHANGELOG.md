@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Stock moves: a ledgered equity alerts on an unusual move, up or down, judged against its own history raw and in excess of a benchmark - the same `move` trigger as the coins'. Thresholds in a new top-level `moves:` block in `rules.yml`; a ledger may set its own `benchmark:`.
+- `move` is an `accepted:` kind, for equities and coins alike.
+- Move horizons start at the last close on or before their start date, so a weekday-only history measures Monday from Friday. Coin histories, which have every day, are unaffected.
+- Daily closes are dated in the exchange's own time, so a listing east of UTC (an ASX bar opens 23:00 UTC the day before) is no longer a day early.
+- The move replay (`python -m portfolio_ledger.moves`) takes an equity ticker too.
+
+### Upgrading from 0.3.0
+
+- A book holding ledgered equities must add a top-level `moves:` block to `rules.yml`, or `moves: null`; without either the scan exits 2. The sample shows the keys.
+- Each ledgered equity costs one daily-history lookup a night, plus one per distinct benchmark.
+
 ## 0.3.0
 
 - One firing rule for every trigger with a level: reported when it starts, again only `renotify_pct` worse. Sub-scale, concentration, take-profit, `crypto_weight` and the loan health factor used to repeat every run.

@@ -283,3 +283,13 @@ def test_the_replay_cli_without_a_moves_block_says_so(tmp_path, capsys):
 def test_the_replay_cli_rejects_an_unknown_portfolio(tmp_path, capsys):
     from portfolio_ledger.moves import main
     assert main(["--portfolio", "nope", "--ticker", COIN, "--root", str(tmp_path)]) == 2
+
+
+def test_an_accepted_move_on_a_coin_is_silent():
+    snap, pr, ledger = equity_book()
+    held = replace(entry(COIN), accepted={"move": END})
+    result = evaluate(snap, pr, {**ledger, COIN: held}, {}, scan_rules(), END,
+                      declared=coin_book(),
+                      histories={COIN: series([0.30]), "XBM-USD": bench()})
+    assert not moves_fired(result)
+    assert coin_row(result)["move_accepted_until"] == END.isoformat()

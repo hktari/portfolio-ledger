@@ -123,6 +123,12 @@ class Rules:
     # None when the portfolio declares no holdings outside IBKR, which is the
     # normal case and must stay indistinguishable from how it behaved before.
     holdings: HoldingsRules | None = None
+    # When a ledgered equity's price move is out of the ordinary. None
+    # disables the check; the flag records whether the key was written at
+    # all, because run_scan refuses a book holding ledgered equities whose
+    # rules made no choice here, null included.
+    moves: MoveRules | None = None
+    moves_declared: bool = False
 
 
 def _moves(raw) -> MoveRules | None:
@@ -201,4 +207,6 @@ def load_rules(path: Path) -> Rules:
             primary=raw["prices"]["primary"], fallback_us=raw["prices"]["fallback_us"]
         ),
         holdings=holdings,
+        moves=_moves(raw.get("moves")),
+        moves_declared="moves" in raw,
     )

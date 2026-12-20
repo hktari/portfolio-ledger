@@ -1,4 +1,4 @@
-"""Out-of-the-ordinary price moves on declared holdings that have a ledger.
+"""Out-of-the-ordinary price moves on ledgered positions: equities and declared coins.
 
 Each horizon's move is judged against the coin's own recent history of moves
 over that same horizon, twice: raw, and in excess of a benchmark (say a major coin). The
@@ -14,7 +14,10 @@ and a minimum size, and both come from rules.yml.
 
 Horizons are calendar days on daily closes. Crypto trades through the weekend
 and the scan does not run then, so the multi-day horizons are also what lets
-Monday's scan see a Saturday move.
+Monday's scan see a Saturday move. Equities have no weekend closes, so a
+window starts at the last close on or before its start date: Monday's 1-day
+move is measured from Friday's close. The same rule covers an exchange
+holiday.
 """
 from __future__ import annotations
 
@@ -26,7 +29,13 @@ from decimal import Decimal
 # Fewer prior windows than this and a standard deviation says nothing useful.
 MIN_SAMPLES = 30
 
+# How far back a window's start may reach for a close when its start date has
+# none: a weekend plus a holiday. Data alignment, not a threshold - a longer
+# gap is missing data, and the window is skipped rather than stretched.
+ASOF_DAYS = 4
+
 COIN_SPECIFIC = "coin-specific"
+STOCK_SPECIFIC = "stock-specific"
 WITH_MARKET = "with the market"
 
 
@@ -58,18 +67,37 @@ class Move:
 
     @property
     def value_pct(self) -> Decimal:
-        """The figure that fired: the excess for a coin-specific move, else the raw one."""
-        return self.horizon.excess_pct if self.kind == COIN_SPECIFIC else self.horizon.move_pct
+        """The figure that fired: the excess for a specific move, else the raw one."""
+        return self.horizon.move_pct if self.kind == WITH_MARKET else self.horizon.excess_pct
 
     @property
     def direction(self) -> str:
         return "up" if self.value_pct > 0 else "down"
 
 
+def _start(closes: dict[dt.date, Decimal], day: dt.date) -> Decimal | None:
+    """The close a window starting on `day` is measured from: that day's, or
+    the last one before it within ASOF_DAYS."""
+    for back in range(ASOF_DAYS + 1):
+        close = closes.get(day - dt.timedelta(days=back))
+        if close is not None:
+            return close
+    return None
+
+
 def _returns(closes: dict[dt.date, Decimal], days: int) -> dict[dt.date, Decimal]:
+    """The move over `days` calendar days ending on each close.
+
+    The end must be a real close; only the start may fall back to an earlier
+    one, so a window never ends on a day the instrument did not trade.
+    """
     step = dt.timedelta(days=days)
-    return {d: (closes[d] / closes[d - step] - 1) * 100
-            for d in closes if d - step in closes}
+    returns = {}
+    for d in closes:
+        start = _start(closes, d - step)
+        if start:
+            returns[d] = (closes[d] / start - 1) * 100
+    return returns
 
 
 def _z(value: Decimal, history: list[Decimal]) -> Decimal | None:
@@ -120,16 +148,18 @@ def _fires(z: Decimal | None, value: Decimal, rules: MoveRules) -> bool:
             and abs(value) >= rules.min_move_pct)
 
 
-def strongest(horizons: list[Horizon], rules: MoveRules) -> Move | None:
+def strongest(horizons: list[Horizon], rules: MoveRules,
+              specific: str = COIN_SPECIFIC) -> Move | None:
     """The most unusual firing horizon, or None on an ordinary day.
 
-    Coin-specific is checked first on each horizon: when both readings fire,
-    the one that says the coin did it alone is the more informative label.
+    The specific reading is checked first on each horizon: when both fire,
+    the one that says the holding did it alone is the more informative label.
+    `specific` names it - coin-specific or stock-specific.
     """
     best = None
     for horizon in horizons:
         if _fires(horizon.z_excess, horizon.excess_pct, rules):
-            move = Move(horizon, COIN_SPECIFIC, horizon.z_excess)
+            move = Move(horizon, specific, horizon.z_excess)
         elif _fires(horizon.z_raw, horizon.move_pct, rules):
             move = Move(horizon, WITH_MARKET, horizon.z_raw)
         else:
@@ -159,7 +189,8 @@ def same_run(move: Move, last: dict | None, today: dt.date, rules: MoveRules,
 
 def replay(closes: dict[dt.date, Decimal], benchmark: dict[dt.date, Decimal],
            rules: MoveRules, renotify_pct: Decimal,
-           since: dt.date | None = None) -> list[tuple[dt.date, Move]]:
+           since: dt.date | None = None,
+           specific: str = COIN_SPECIFIC) -> list[tuple[dt.date, Move]]:
     """What the nightly scan would have alerted on, day by day, over a history.
 
     Weekdays only, because that is when the scan runs, so the record a replay
@@ -171,7 +202,7 @@ def replay(closes: dict[dt.date, Decimal], benchmark: dict[dt.date, Decimal],
         if today.weekday() > 4 or (since is not None and today < since):
             continue
         visible = {d: c for d, c in closes.items() if d <= today}
-        move = strongest(measure(visible, benchmark, rules), rules)
+        move = strongest(measure(visible, benchmark, rules), rules, specific)
         if move is None or same_run(move, last, today, rules, renotify_pct):
             continue
         last = {"date": today.isoformat(), "direction": move.direction,
@@ -181,14 +212,16 @@ def replay(closes: dict[dt.date, Decimal], benchmark: dict[dt.date, Decimal],
 
 
 def main(argv=None) -> int:
-    """Replay a ledgered coin's history: `python -m portfolio_ledger.moves --portfolio sample
-    --ticker CRYPTO:XCN --days 365`. Read-only - prints, writes nothing."""
+    """Replay a ledgered holding's history: `python -m portfolio_ledger.moves --portfolio sample
+    --ticker CRYPTO:XCN --days 365`, or an equity such as `--ticker NYSE:XBOT`.
+    Read-only - prints, writes nothing."""
     import argparse
     from pathlib import Path
 
     from portfolio_ledger.holdings import load_holdings
+    from portfolio_ledger.ledger import load_ledger
     from portfolio_ledger.portfolio import PortfolioError, load as load_portfolio
-    from portfolio_ledger.pricefeed import StaticSource, YahooSource, fetch_closes
+    from portfolio_ledger.pricefeed import StaticSource, YahooSource, fetch_closes, yahoo_symbol
     from portfolio_ledger.rules import load_rules
 
     parser = argparse.ArgumentParser(description=main.__doc__)
@@ -209,30 +242,46 @@ def main(argv=None) -> int:
         print(exc)
         return 2
     rules = load_rules(pdir / "config" / "rules.yml")
-    move_rules = rules.holdings.moves if rules.holdings is not None else None
-    if move_rules is None:
-        print(f"{pdir}/config/rules.yml sets no holdings.moves - nothing to replay")
-        return 2
+    ledger = load_ledger(pdir / "ledger") if (pdir / "ledger").is_dir() else {}
     book = load_holdings(pdir / "holdings.yml")
     holding = next((h for h in (book.holdings if book else ())
                     if h.ticker == args.ticker), None)
-    if holding is None:
-        print(f"{args.ticker} is not declared in {pdir}/holdings.yml")
+
+    if holding is not None:
+        # A declared coin, judged by the holdings sleeve's thresholds.
+        move_rules = rules.holdings.moves if rules.holdings is not None else None
+        if move_rules is None:
+            print(f"{pdir}/config/rules.yml sets no holdings.moves - nothing to replay")
+            return 2
+        symbol, specific = holding.quote_symbol, COIN_SPECIFIC
+    elif args.ticker in ledger:
+        # A ledgered equity: anything with a ledger that is not declared.
+        move_rules = rules.moves
+        if move_rules is None:
+            print(f"{pdir}/config/rules.yml sets no moves - nothing to replay")
+            return 2
+        symbol, specific = yahoo_symbol(args.ticker), STOCK_SPECIFIC
+    else:
+        print(f"{args.ticker} is neither declared in {pdir}/holdings.yml "
+              f"nor ledgered in {pdir}/ledger")
         return 2
 
+    entry = ledger.get(args.ticker)
+    benchmark_symbol = (entry.benchmark if entry is not None and entry.benchmark
+                        else move_rules.benchmark)
     span = args.days + move_rules.lookback_days + max(move_rules.horizons_days)
     sources = [StaticSource.from_file(args.prices_json) if args.prices_json
                else YahooSource()]
-    closes = fetch_closes(holding.quote_symbol, span, sources)
-    benchmark = fetch_closes(move_rules.benchmark, span, sources)
+    closes = fetch_closes(symbol, span, sources)
+    benchmark = fetch_closes(benchmark_symbol, span, sources)
     if not closes or not benchmark:
-        print("no price history for the coin or the benchmark")
+        print(f"no price history for {symbol} or the benchmark {benchmark_symbol}")
         return 2
     since = max(closes) - dt.timedelta(days=args.days)
     for day, move in replay(closes, benchmark, move_rules,
-                            rules.triggers.renotify_pct, since=since):
+                            rules.triggers.renotify_pct, since=since, specific=specific):
         h = move.horizon
-        print(f"{day} · {h.move_pct:+.1f}% {h.days}d ({move_rules.benchmark} "
+        print(f"{day} · {h.move_pct:+.1f}% {h.days}d ({benchmark_symbol} "
               f"{h.benchmark_pct:+.1f}%, {move.kind}, {abs(move.z):.1f}σ) "
               f"· close {closes[day]:.4f}")
     return 0

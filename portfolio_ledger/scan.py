@@ -10,7 +10,9 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 
 from portfolio_ledger.pricefeed import PriceResult
-from portfolio_ledger.moves import measure, same_run, strongest
+from portfolio_ledger.moves import (
+    COIN_SPECIFIC, STOCK_SPECIFIC, measure, same_run, strongest,
+)
 # Aliased deliberately: sizing.SUB_SCALE is a band classification, scan.SUB_SCALE
 # below is a trigger kind. Same string, two different vocabularies.
 from portfolio_ledger.sizing import OVER_CAP, SUB_SCALE as SUB_SCALE_BAND, classify, compute_bands
@@ -190,7 +192,7 @@ def _carry_latches(record: dict, previous_state: dict | None, ticker: str) -> No
     next priced day re-reports all of them as new.
     """
     for key, value in _previous_row(previous_state, ticker).items():
-        if key.endswith("_fired_at") or key == "stale_after":
+        if key.endswith("_fired_at") or key in ("stale_after", "move_last"):
             record[key] = value
 
 
@@ -221,24 +223,34 @@ def _previous_move(previous_state: dict | None, ticker: str) -> dict | None:
     return None
 
 
-def _judge_move(holding, record: dict, closes, benchmark, move_rules,
-                previous_state, today: dt.date, renotify_pct: Decimal,
-                gaps: list[str]) -> Trigger | None:
-    """Measure one ledgered coin's move, latch it (moves.same_run), and return
-    the trigger if it speaks."""
-    last = _previous_move(previous_state, holding.ticker)
+def _judge_move(ticker: str, price: Decimal, record: dict, closes, benchmark,
+                benchmark_symbol: str, move_rules, previous_state, today: dt.date,
+                renotify_pct: Decimal, gaps: list[str], specific: str = COIN_SPECIFIC,
+                accepted: dt.date | None = None) -> Trigger | None:
+    """Measure one ledgered holding's move, latch it (moves.same_run), and
+    return the trigger if it speaks.
+
+    `accepted` is the ledger's `accepted: {move: <date>}`: until then a move
+    stays in the evidence, silently, and the latch is left where it was, so
+    a run still going the day after the date speaks again.
+    """
+    last = _previous_move(previous_state, ticker)
     if last:
         record["move_last"] = last
     if not closes or not benchmark:
         # Unverified is not quiet: a gap breaks silence like an unpriced coin.
         record["moves"] = None
-        gaps.append(f"{holding.ticker} price history")
+        gaps.append(f"{ticker} price history")
         return None
 
     horizons = measure(closes, benchmark, move_rules)
     record["moves"] = [_horizon_row(h) for h in horizons]
-    move = strongest(horizons, move_rules)
+    move = strongest(horizons, move_rules, specific)
     if move is None:
+        return None
+
+    if accepted is not None:
+        record["move_accepted_until"] = accepted.isoformat()
         return None
 
     if same_run(move, last, today, move_rules, renotify_pct):
@@ -249,14 +261,14 @@ def _judge_move(holding, record: dict, closes, benchmark, move_rules,
     h = move.horizon
     detail = {
         "date": today.isoformat(),
-        "ticker": holding.ticker,
-        "price": str(holding.price),
+        "ticker": ticker,
+        "price": str(price),
         "horizon_days": h.days,
         "kind": move.kind,
         "direction": move.direction,
         "value_pct": _pct(value),
         "move_pct": _pct(h.move_pct),
-        "benchmark": move_rules.benchmark,
+        "benchmark": benchmark_symbol,
         "benchmark_pct": _pct(h.benchmark_pct),
         "excess_pct": _pct(h.excess_pct),
         "z": _pct(move.z),
@@ -264,13 +276,21 @@ def _judge_move(holding, record: dict, closes, benchmark, move_rules,
     record["move_last"] = {"date": detail["date"], "direction": move.direction,
                            "value_pct": detail["value_pct"]}
     return Trigger(
-        holding.ticker, MOVE,
-        f"{holding.ticker}: {h.move_pct:+.1f}% over {h.days}d against "
-        f"{move_rules.benchmark} {h.benchmark_pct:+.1f}% - {move.kind}, "
+        ticker, MOVE,
+        f"{ticker}: {h.move_pct:+.1f}% over {h.days}d against "
+        f"{benchmark_symbol} {h.benchmark_pct:+.1f}% - {move.kind}, "
         f"{abs(move.z):.1f} sigma. Find the cause and record it in "
         "the ledger",
         detail,
     )
+
+
+def benchmark_for(entry, move_rules) -> str:
+    """The quote symbol a holding's move is measured against: its ledger's
+    own `benchmark:`, else the rules' default."""
+    if entry is not None and entry.benchmark:
+        return entry.benchmark
+    return move_rules.benchmark
 
 
 def evaluate(snapshot, prices: PriceResult, ledger: dict, peaks: dict,
@@ -283,8 +303,9 @@ def evaluate(snapshot, prices: PriceResult, ledger: dict, peaks: dict,
     (portfolio_ledger.holdings.ValuedBook). It is duck-typed on purpose: holdings.py
     imports currency_mismatch from here, so importing it back would cycle.
 
-    `histories` maps a ledgered declared ticker, and the move benchmark's quote
-    symbol, to its daily closes. Only consulted when rules.holdings.moves is set.
+    `histories` maps a ledgered ticker - equity or declared coin - and each
+    move benchmark's quote symbol to its daily closes. Only consulted when
+    rules.moves or rules.holdings.moves is set.
 
     `notices` are triggers decided before evaluation, reported with the rest.
     """
@@ -514,6 +535,19 @@ def evaluate(snapshot, prices: PriceResult, ledger: dict, peaks: dict,
                 {"value": str(value), "floor": str(bands.floor)},
             ))
 
+        # Unusual moves, up or down. The take-profit and the tripwires are
+        # lines; this is the price doing something out of character between
+        # them - a 50% run that stops short of the target included.
+        if rules.moves is not None:
+            bench_symbol = benchmark_for(entry, rules.moves)
+            fired = _judge_move(
+                ticker, price, record, histories.get(ticker),
+                histories.get(bench_symbol), bench_symbol, rules.moves,
+                previous_state, today, renotify, gaps, specific=STOCK_SPECIFIC,
+                accepted=entry.accepted_until(MOVE, today))
+            if fired is not None:
+                triggers.append(fired)
+
         # Reported once per stale_after date, then owned by the review. Read
         # from the previous *evidence*, which carries the elapsed date every
         # run it holds: the previous triggers list only holds what fired, so
@@ -588,10 +622,13 @@ def evaluate(snapshot, prices: PriceResult, ledger: dict, peaks: dict,
             # A ledger is the opt-in. The benchmark and other unledgered coins have none, and their moves
             # are the market rather than an event to research.
             if move_rules is not None and holding.ticker in ledger:
+                coin_entry = ledger[holding.ticker]
+                bench_symbol = benchmark_for(coin_entry, move_rules)
                 fired = _judge_move(
-                    holding, record, histories.get(holding.ticker),
-                    histories.get(move_rules.benchmark), move_rules,
-                    previous_state, today, rules.triggers.renotify_pct, gaps)
+                    holding.ticker, holding.price, record, histories.get(holding.ticker),
+                    histories.get(bench_symbol), bench_symbol, move_rules,
+                    previous_state, today, rules.triggers.renotify_pct, gaps,
+                    accepted=coin_entry.accepted_until(MOVE, today))
                 if fired is not None:
                     triggers.append(fired)
             evidence.append(record)
